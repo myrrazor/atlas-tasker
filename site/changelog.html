@@ -74,13 +74,22 @@
     </header>
     <div class="legal-content">
       <section class="shell">
+        <h2>v1.18.4 — Go toolchain security fix</h2>
+        <ul>
+          <li>Go toolchain moved to 1.26.11 to fix GO-2026-6859.</li>
+          <li><code>golang.org/x/net</code> moved to v0.62.0 to fix GO-2026-6866 and GO-2026-6860.</li>
+          <li>Docs, site and plugin pins moved to v1.18.4.</li>
+        </ul>
+        <p><a href="https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.4">Download v1.18.4 and read its verification results</a>. The installer selects this stable release.</p>
+      </section>
+      <section class="shell">
         <h2>v1.18.3 — TUI live-board and release rehearsal fixes</h2>
         <ul>
           <li>Release rehearsal commits the workspace files <code>tracker init</code> creates before it dispatches, so the smoke no longer stops with <code>dirty_repo</code>. When <code>VERSION</code> is unset, it uses the latest <code>vMAJOR.MINOR.PATCH</code> git tag.</li>
           <li>The TUI watch loop follows SQLite <code>data_version</code>. A commit that lands before the next tick is still loaded when a WAL spill moves the file stamp first, and a failed generation read still reloads on the next tick.</li>
           <li>Docs, site and plugin pins moved to v1.18.3.</li>
         </ul>
-        <p><a href="https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.3">Download v1.18.3 and read its verification results</a>. The installer selects this stable release.</p>
+        <p><a href="https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.3">Download v1.18.3 and read its verification results</a>.</p>
       </section>
       <section class="shell">
         <h2>v1.18.2 — Quarantine, checksum and installer fixes</h2>
