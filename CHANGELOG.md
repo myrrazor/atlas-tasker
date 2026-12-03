@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## v1.18.4 - Go toolchain security fix (2026-12-03)
+
+[Download v1.18.4 and read its verification results](https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.4).
+
+- Go toolchain moved to 1.26.11 to fix GO-2026-6859.
+- golang.org/x/net moved to v0.62.0 to fix GO-2026-6866 and GO-2026-6860. That module release also moves golang.org/x/sync, golang.org/x/sys, golang.org/x/term, and golang.org/x/text to the versions it requires.
+
 ## v1.18.3 - TUI live-board and release rehearsal fixes (2026-10-31)
 
 [Download v1.18.3 and read its verification results](https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.3).
