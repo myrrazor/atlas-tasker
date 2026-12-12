@@ -68,37 +68,35 @@ MCP entries named `atlas-tasker` (`mcp serve --global --tool-profile workflow`)
 for detected agents unless you pass `--no-agents`. Restart the client afterward.
 Grok also needs its own project-trust prompt before local skills appear.
 
-Ordinary init does **not** open a picker. Detected agents are configured
-automatically. The older Herder-style picker is still `--integrations` or
-bare `tracker integrations install`:
+For a choice of clients, run `tracker init --integrations` first. The picker
+opens before Atlas creates a workspace or writes any agent configuration.
 
 ```text
-Set up coding-agent integrations now? [Y/n]
 Coding agents on this machine:
-  1. [x] cursor    found cursor in PATH
-  2. [ ] claude    not detected
-  3. [ ] grok      not detected
+  1. [ ] claude    not detected
+  2. [ ] codex     not detected
+  3. [x] cursor    found cursor in PATH
   ...
 Press Enter to install the checked agents
 ```
 
 Detected agents are checked. Detection looks at commands and configuration
 paths; it does not prove an authenticated provider account. Enter accepts the
-checked agents. Names or numbers replace the selection; `none` or `q` skips it.
-Only selected guidance files are written. Open that repo in the agent and ask
+checked agents. Names or numbers replace the selection. Choose `none` or `q`
+to create the workspace without agent setup. Atlas writes guidance for selected
+targets and registers only selected clients it detects. Open that repo in the agent and ask
 for the board — there is no second product install. See [integration
 destinations and behavior](guides/agent-integrations.md).
 
 You can always set up later from your project:
 
 ```bash
-tracker init
-# Open the picker after initialization (TTY only):
-tracker init --integrations
+# Create the workspace with no agent setup:
+tracker init --no-agents
 # Inspect detection without writing anything:
 tracker integrations detect --json
-# Reopen the picker:
-tracker integrations install
+# Choose clients when ready (TTY only):
+tracker init --integrations
 # Choose targets without a prompt:
 tracker integrations install --targets claude,codex,cursor
 ```
@@ -112,8 +110,10 @@ curl -fsSL https://raw.githubusercontent.com/myrrazor/atlas-tasker/main/scripts/
 
 Non-interactive installs and `--json` CLI invocations never prompt. For automation,
 use `tracker init --skip-integrations --json`, then explicit integration targets.
-Running `tracker init --integrations` without a terminal fails with instructions
-for the non-interactive command.
+Running `tracker init --integrations` without a terminal fails before any writes.
+
+The `--git-mode` flag accepts `shared`, `private`, or `unmanaged`. If omitted,
+init keeps the existing workspace mode or uses the machine default for a new board.
 
 `tracker init` writes Atlas-managed MCP entries for detected agents unless you
 opt out. `tracker integrations install` writes instructions and the `atlas-worker`

@@ -434,6 +434,8 @@ func (s *Server) runTicketAction(w http.ResponseWriter, r *http.Request, ctx con
 		ticket, err = s.actions.RequestReviewWithReviewer(ctx, id, contracts.Actor(strings.TrimSpace(r.Form.Get("reviewer"))), actor, reason)
 	case "approve":
 		ticket, err = s.actions.ApproveTicket(ctx, id, actor, reason)
+	case "reject":
+		ticket, err = s.actions.RejectTicket(ctx, id, actor, reason)
 	case "complete":
 		ticket, err = s.actions.CompleteTicket(ctx, id, actor, reason)
 	case "schedule":
@@ -535,14 +537,24 @@ func (s *Server) handleScheduleAction(w http.ResponseWriter, r *http.Request) {
 			s.writeActionError(w, r, apperr.New(apperr.CodeInvalidInput, "ticket id is required"), "")
 			return
 		}
-		ticket, err := s.actions.SetTicketSchedule(ctx, ticketID, at, contracts.Actor(strings.TrimSpace(r.Form.Get("runner"))), actor, reasonFromForm(r, "web schedule ticket"))
-		if err != nil {
+		if err := s.guardTicketRevision(ctx, r, ticketID, func(locked context.Context) {
+			r := r.WithContext(locked)
+			ticket, err := s.actions.SetTicketSchedule(locked, ticketID, at, contracts.Actor(strings.TrimSpace(r.Form.Get("runner"))), actor, reasonFromForm(r, "web schedule ticket"))
+			if err != nil {
+				s.writeActionError(w, r, err, ticketID)
+				return
+			}
+			s.actionSuccess(w, r, ticket.ID, "scheduled "+ticket.ID)
+		}); err != nil {
 			s.writeActionError(w, r, err, ticketID)
+		}
+	case "tick":
+		project, err := s.scheduleProject(ctx, r)
+		if err != nil {
+			s.writeActionError(w, r, err, "")
 			return
 		}
-		s.actionSuccess(w, r, ticket.ID, "scheduled "+ticket.ID)
-	case "tick":
-		result, err := s.actions.TickSchedules(ctx, time.Time{}, actor, reasonFromForm(r, "web schedule tick"))
+		result, err := s.actions.TickSchedulesForProject(ctx, time.Time{}, actor, reasonFromForm(r, "web schedule tick"), project)
 		if err != nil {
 			s.writeActionError(w, r, err, "")
 			return
@@ -551,7 +563,11 @@ func (s *Server) handleScheduleAction(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, "atlas_web_schedule_tick", result)
 			return
 		}
-		s.actionSuccess(w, r, "", fmt.Sprintf("processed %d due schedule(s)", len(result.Entries)))
+		flash := fmt.Sprintf("processed %d due schedule(s)", len(result.Entries)-result.Skipped)
+		if result.Skipped > 0 {
+			flash += fmt.Sprintf(", skipped %d", result.Skipped)
+		}
+		s.actionSuccess(w, r, "", flash)
 	default:
 		s.writeActionError(w, r, apperr.New(apperr.CodeInvalidInput, "unknown web schedule action: "+action), "")
 	}
@@ -654,7 +670,24 @@ func (s *Server) handleBulkTicketAction(w http.ResponseWriter, r *http.Request) 
 			s.writeJSON(w, "atlas_web_bulk", result)
 			return
 		}
-		s.actionSuccess(w, r, "", fmt.Sprintf("bulk %s: %d succeeded", op.Kind, result.Summary.Succeeded))
+		summary := result.Summary
+		message := fmt.Sprintf("Bulk %s · %d total, %d succeeded, %d failed", op.Kind, summary.Total, summary.Succeeded, summary.Failed)
+		if summary.Skipped > 0 {
+			message += fmt.Sprintf(", %d previewed", summary.Skipped)
+		}
+		if summary.Failed > 0 {
+			var failed, reasons []string
+			for _, item := range result.Results {
+				if !item.OK {
+					failed = append(failed, item.TicketID)
+					reasons = append(reasons, item.TicketID+": "+item.Error)
+				}
+			}
+			r.Form.Set("ticket_ids", strings.Join(failed, ", "))
+			s.writeActionError(w, r.WithContext(locked), apperr.New(apperr.CodeConflict, message+". "+strings.Join(reasons, " · ")), "")
+			return
+		}
+		s.actionSuccess(w, r, "", message)
 	}); err != nil {
 		s.writeActionError(w, r, err, "")
 	}
@@ -741,6 +774,9 @@ func (s *Server) finishAction(w http.ResponseWriter, r *http.Request, ticketID s
 		http.Redirect(w, r, schedule+"?"+q.Encode(), http.StatusSeeOther)
 		return
 	}
+	if filters, ok := returnBoardFilters(r); ok {
+		q = filters
+	}
 	if clearTicket {
 		q.Del("ticket")
 		q.Del("new")
@@ -749,6 +785,18 @@ func (s *Server) finishAction(w http.ResponseWriter, r *http.Request, ticketID s
 	}
 	q.Set("flash", flash)
 	http.Redirect(w, r, s.actionBoardPath(project)+"?"+q.Encode(), http.StatusSeeOther)
+}
+
+// Keep navigation context separate from similarly named ticket edits.
+func returnBoardFilters(r *http.Request) (url.Values, bool) {
+	if !r.PostForm.Has("return_filters") {
+		return nil, false
+	}
+	values, err := url.ParseQuery(r.PostForm.Get("return_filters"))
+	if err != nil {
+		return nil, false
+	}
+	return boardFilters(values, "").FilterValues(), true
 }
 
 func (s *Server) actionProject(r *http.Request, ticketID string) string {

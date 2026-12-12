@@ -261,3 +261,91 @@ func mustLocation(t *testing.T, name string) *time.Location {
 func formHeaders() map[string]string {
 	return map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Origin": "http://127.0.0.1"}
 }
+
+func TestScheduleTickRespectsVisibleProject(t *testing.T) {
+	h := newWebHarness(t, false)
+	ctx := context.Background()
+	if err := h.actions.CreateProject(ctx, contracts.Project{Key: "OPS", Name: "Ops", CreatedAt: h.now, SchemaVersion: contracts.CurrentSchemaVersion}); err != nil {
+		t.Fatal(err)
+	}
+	other, err := h.actions.CreateTrackedTicket(ctx, contracts.TicketSnapshot{
+		Project: "OPS", Title: "Outside this timeline", Type: contracts.TicketTypeTask, Status: contracts.StatusReady,
+		Priority: contracts.PriorityMedium, CreatedAt: h.now, UpdatedAt: h.now, SchemaVersion: contracts.CurrentSchemaVersion,
+	}, "human:owner", "seed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{h.ticketID, other.ID} {
+		if _, err := h.actions.SetTicketSchedule(ctx, id, h.now.Add(time.Minute), "human:owner", "human:owner", "two due"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.actions.Clock = func() time.Time { return h.now.Add(2 * time.Minute) }
+	tick := func(project string) httpResult {
+		return h.doAuthed(t, http.MethodPost, "/actions/schedule/tick?return=schedule&project="+project, withCSRF(url.Values{}).Encode(), formHeaders())
+	}
+	if res := tick("UNKNOWN"); res.code != http.StatusBadRequest {
+		t.Fatalf("unknown project: %d", res.code)
+	}
+	if res := tick("ops"); res.code != http.StatusSeeOther {
+		t.Fatalf("tick: %d %s", res.code, res.body)
+	}
+	for _, id := range []string{h.ticketID, other.ID} {
+		ticket, err := h.actions.Tickets.GetTicket(ctx, id)
+		if err != nil || ticket.Schedule == nil || ticket.Schedule.TriggeredAt.IsZero() != (id == h.ticketID) {
+			t.Fatalf("unexpected tick for %s: %+v, %v", id, ticket.Schedule, err)
+		}
+	}
+}
+
+func TestTimelineRevisionsProtectReplacement(t *testing.T) {
+	h := newWebHarness(t, false).withLocation(t, time.UTC)
+	ctx := context.Background()
+	set := func(at time.Time) {
+		if _, err := h.actions.SetTicketSchedule(ctx, h.ticketID, at, "human:owner", "human:owner", "replace"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(h.now.Add(time.Hour))
+	const query = "?date=2026-06-16&project=WEB"
+	page := h.doAuthed(t, http.MethodGet, "/schedule"+query, "", nil)
+	key := "expected_revision." + h.ticketID
+	rev := formValueFromBody(t, page.body, key)
+	if !validRevision(rev) || formValueFromBody(t, page.body, "expected_revision") != rev {
+		t.Fatal("missing timeline revision")
+	}
+	replacement := h.now.Add(2 * time.Hour)
+	set(replacement)
+	for path, form := range map[string]url.Values{
+		"/actions/schedule/set":                              {key: {rev}, "ticket_id": {h.ticketID}, "at": {"2026-06-16T18:00"}, "runner": {"human:owner"}, "reason": {"keep the typed reason"}},
+		"/actions/tickets/" + h.ticketID + "/schedule/clear": {"expected_revision": {rev}},
+	} {
+		res := h.doAuthed(t, http.MethodPost, path+query+"&return=schedule", withCSRF(form).Encode(), formHeaders())
+		if res.code != http.StatusConflict || !strings.Contains(res.body, "2026-06-16 17:00 UTC") || !strings.Contains(res.body, form.Get("reason")) {
+			t.Fatalf("%s: %d %s", path, res.code, excerpt(res.body, "alert"))
+		}
+		current, err := h.actions.Tickets.GetTicket(ctx, h.ticketID)
+		if err != nil || current.Schedule == nil || !current.Schedule.At.Equal(replacement) {
+			t.Fatalf("replacement lost: %+v, %v", current.Schedule, err)
+		}
+	}
+}
+
+func TestDrawerUsesRunnerAtTriggerAfterReassignment(t *testing.T) {
+	h := newWebHarness(t, false)
+	ctx := context.Background()
+	if _, err := h.actions.SetTicketSchedule(ctx, h.ticketID, h.now.Add(time.Minute), "human:first", "human:owner", "reminder"); err != nil {
+		t.Fatal(err)
+	}
+	h.actions.Clock = func() time.Time { return h.now.Add(2 * time.Minute) }
+	if _, err := h.actions.TickSchedules(ctx, time.Time{}, "human:owner", "due"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.actions.AssignTicket(ctx, h.ticketID, "human:next", "human:owner", "reassign"); err != nil {
+		t.Fatal(err)
+	}
+	got := h.doAuthed(t, http.MethodGet, "/board?ticket="+h.ticketID, "", nil)
+	if got.code != http.StatusOK || !strings.Contains(got.body, "<strong>human:first</strong> ·") || !strings.Contains(got.body, `name="runner" value="human:next"`) {
+		t.Fatalf("historical runner or next default missing: %s", excerpt(got.body, "Triggered"))
+	}
+}

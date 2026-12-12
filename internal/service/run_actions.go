@@ -28,7 +28,7 @@ func (s *ActionService) DispatchRun(ctx context.Context, ticketID string, agentI
 		if !actor.IsValid() {
 			return DispatchResult{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid actor: %s", actor))
 		}
-		agentID = normalizeDispatchAgentID(agentID)
+		agentID = NormalizeDispatchAgentID(agentID)
 		if agentID == "" {
 			return DispatchResult{}, apperr.New(apperr.CodeInvalidInput, "agent id is required")
 		}
@@ -63,17 +63,6 @@ func (s *ActionService) DispatchRun(ctx context.Context, ticketID string, agentI
 		}
 		if !entry.Eligible {
 			return DispatchResult{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("agent %s is not eligible for %s (%s)", agent.AgentID, ticket.ID, strings.Join(entry.ReasonCodes, ", ")))
-		}
-		runs, err := s.Runs.ListRuns(ctx, ticket.ID)
-		if err != nil {
-			return DispatchResult{}, err
-		}
-		if !ticket.AllowParallelRuns {
-			for _, existing := range runs {
-				if runIsActive(existing.Status) {
-					return DispatchResult{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s already has active run %s", ticket.ID, existing.RunID))
-				}
-			}
 		}
 		runID, err := nextRunID(ctx, s.Runs, s.now())
 		if err != nil {
@@ -164,12 +153,13 @@ func (s *ActionService) DispatchRun(ctx context.Context, ticketID string, agentI
 	})
 }
 
-func normalizeDispatchAgentID(agentID string) string {
-	agentID = strings.TrimSpace(agentID)
-	if strings.HasPrefix(agentID, "agent:") {
-		return strings.TrimSpace(strings.TrimPrefix(agentID, "agent:"))
+// NormalizeDispatchAgentID accepts an agent ID or an agent actor.
+func NormalizeDispatchAgentID(agentID string) string {
+	agentID = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(agentID), "agent:"))
+	if agentID == "" {
+		return ""
 	}
-	return agentID
+	return sanitizeAgentID(agentID)
 }
 
 func isSelfDispatchActor(actor contracts.Actor, agent *contracts.AgentProfile) bool {
@@ -323,6 +313,12 @@ func (s *ActionService) finishRun(ctx context.Context, runID string, actor contr
 		if err != nil {
 			return contracts.RunSnapshot{}, err
 		}
+		if !actor.IsValid() {
+			return contracts.RunSnapshot{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid actor: %s", actor))
+		}
+		if run.Status == next || (run.Status == contracts.RunStatusCleanedUp && run.Result == result) {
+			return run, nil
+		}
 		if next == contracts.RunStatusCompleted {
 			ticket, err := s.Tickets.GetTicket(ctx, run.TicketID)
 			if err != nil {
@@ -383,7 +379,7 @@ func (s *ActionService) finishRun(ctx context.Context, runID string, actor contr
 }
 
 func (s *ActionService) agentEligibility(ctx context.Context, ticket contracts.TicketSnapshot, agentID string) (AgentEligibilityEntry, error) {
-	report, err := NewQueryService(s.Root, s.Projects, s.Tickets, s.Events, s.Projection, s.Clock).AgentEligibility(ctx, ticket.ID)
+	report, err := NewQueryService(s.Root, s.Projects, s.Tickets, s.Events, s.Projection, s.Clock).ticketEligibility(ctx, ticket, &eligibilityInputs{})
 	if err != nil {
 		return AgentEligibilityEntry{}, err
 	}

@@ -192,13 +192,14 @@ Setup and update behavior:
 - `tracker setup status` and `tracker integrations status` report skill/block versions, workspace binding, integration state, and repair reasons
 - `tracker integrations repair <target>` refreshes drifted Atlas-owned files and MCP registration; `disconnect` removes only matching Atlas-owned entries and requires confirmation after manual edits
 - The shell installer may offer `tracker setup` after an explicit TTY yes; unattended install never initializes the current directory
-- plain `tracker init` configures detected agents without a picker; `tracker init --integrations` opens the six-target picker only when stdin and stdout are TTYs; `--skip-integrations` / `--no-agents` skip agent writes
+- Plain `tracker init` configures detected agents. Use `--no-agents` or `--skip-integrations` to skip agent writes. `tracker init --integrations` requires a TTY and asks before setup. Selecting none skips client writes. A conflicting client entry is preserved and reported.
+- Git mode comes from an explicit `--git-mode`, the existing workspace setting, then the machine default. Invalid values fail before scaffolding.
 - `tracker integrations install` accepts `claude`, `codex`, `cursor`, `openclaw`, `grok`, and `generic`; scripts should pass one target or `--targets <list>`
 - `none` and `q` leave integration installation skipped; JSON and non-TTY invocations never prompt
 - integration installation writes project guidance and skills but does not register an MCP client
 - `tracker update --check` and `--dry-run` do not replace the binary; applying an update requires `--yes`
 - update apply verifies `checksums.txt` and, unless explicitly skipped, a GitHub build attestation before replacing the current executable
-- `tracker update` replaces only the binary; rerun the desired integration install to refresh generated skill files
+- `tracker update` replaces the binary atomically and refreshes the installer receipt if it matched the previous executable. Rerun the desired integration install to refresh generated skill files.
 
 See [coding-agent integrations](guides/agent-integrations.md) and [updating](guides/updating.md).
 
@@ -285,7 +286,7 @@ Rules:
 
 Rules:
 
-- dispatch suggestion and queue surfaces reuse the same eligibility and runbook resolution logic used by live dispatch
+- Named and automatic dispatch both recheck ticket blockers and agent eligibility under the write lock. Queue and suggestion use the same readiness rules.
 - `dispatch run` auto-routes only when exactly one agent is eligible; otherwise it requires `--agent`
 - bulk dispatch preserves the exact saved-view order and still re-checks eligibility at apply time
 - runbook resolution order is ticket override, agent default, project mapping, then built-in default
@@ -304,7 +305,7 @@ Rules:
 - `run handoff` opens any required runbook gates for the run and can also open an explicit `--next-gate`
 - rejecting a run-scoped gate sends the run back to `active`
 - approving or waiving the last open run-scoped gate relaxes the run back to `handoff_ready`
-- open gates block dispatch, `run complete`, and `ticket complete`
+- Open gates block dispatch, `run complete` and `ticket complete`. Reviewers can claim and decide their review. In `review_gate` mode, any other open gate prevents automatic completion.
 
 ## Security Keys And Trust
 
@@ -443,7 +444,8 @@ Rules:
 - backup snapshots include canonical Atlas-owned data only; private keys, local trust decisions, redaction previews, backup snapshots, generated goal files, runtime/worktree/provider state, remotes, notifiers, and MCP approvals are excluded
 - backup records and manifests live under `.tracker/backups/manifests/`; archives live under `.tracker/backups/snapshots/`
 - automatic checkpoint state (ledger, isolated bare repo, targets) lives under `$XDG_STATE_HOME/atlas-tasker/backups/<workspace-id>/` and is never stored as a Git remote in the user's project
-- `backup restore-plan` is side-effect free and does not persist a plan or append an event
+- A `project:<KEY>` restore merges only the selected history and preserves other projects, including when the archive contains shared monthly logs. If a single event spans both sides of the restore, the operation stops. Review a workspace backup instead.
+- `backup restore-plan` saves a local plan and hashes without changing tickets or appending an event
 - `backup restore-apply` recomputes the plan under the write lock, requires `--yes`, and writes only paths on the restore allowlist
 - `backup drill` without `--target` is read-only against local snapshots; with `--target` it verifies a disposable remote and builds a restore plan without applying it
 - `backup auto status`, `backup tick`, `backup run --now`, and `backup watch` share one checkpoint worker; they never print remote credentials or sensitive URLs
@@ -597,7 +599,8 @@ Rules:
 - `export verify` works by bundle id or direct archive path and validates manifest membership plus per-file checksums
 - direct-path verification reports missing sidecars with structured reason strings such as `sidecar_manifest_missing:<path>` or `sidecar_checksum_missing:<path>` instead of raw filesystem errors
 - Atlas bundle import is snapshot-first: it restores canonical markdown snapshots into the target workspace, but it does not copy the source workspace's `.tracker/events/` files into the live target workspace
-- structured Jira CSV and GitHub JSON imports are create-only in v1.5; existing ticket ids are reported as conflicts during preview and block apply
+- Atlas imports keep the destination workspace configuration. Preview lists skipped configuration and any ticket conflicts.
+- Jira CSV and GitHub JSON imports are create-only. Preview checks duplicate IDs, existing tickets and relationship targets before apply. In Jira CSV, `Blocks` names successors and `Blocked By` names prerequisites.
 - GitHub JSON import is metadata-link import only; it creates Atlas tickets and preserves the external source URL as import provenance
 - Atlas bundle import rejects path traversal, non-allowlisted paths (including `.git/hooks` and `.ssh`), and staged-copy conflicts before canonical writes land
 
@@ -629,6 +632,8 @@ Rules:
 - handoff creation records a handoff packet; explicit review gates remain visible through `tracker gate list` and `tracker inbox`
 
 ## TUI
+
+The highlighted ticket is the target of the current action. Search consumes typed shortcut letters. Press Esc to leave a saved view. In Edit, Ctrl+J inserts a description line. Only changed fields are saved. If another writer changed the same field, reload the ticket before retrying.
 
 - `tracker tui [--actor <ACTOR>] [--style table|kanban]`
 
@@ -670,6 +675,8 @@ Rules:
 
 Project keys are path-derived identifiers and must match `^[A-Z][A-Z0-9_-]{0,31}$`. Atlas rejects slashes, dots, whitespace, shell home markers, control characters, and lowercase project keys instead of normalizing them into paths.
 
+The CLI and MCP apply defaults from a named template to fields the caller omits. Explicit fields take precedence.
+
 Template names are path-derived identifiers under `.tracker/templates/` and must match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`.
 
 ## Ticket CRUD
@@ -679,6 +686,8 @@ Template names are path-derived identifiers under `.tracker/templates/` and must
 - `tracker ticket edit <ID> [flags] [--actor <ACTOR>] [--reason <TEXT>]`
 - `tracker ticket archive <ID>` (`ticket delete` is kept as a compatibility alias)
 - `tracker ticket list [--project <KEY>] [--status <STATUS>] [--assignee <ACTOR>] [--type <TYPE>]`
+
+An edit must leave a valid ticket. A scheduled ticket requires an assignee. Archiving a completed ticket keeps its `done` status and its dependencies satisfied.
 
 Ticket IDs are path-derived and must match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`. Ticket titles are normalized for terminal display: layout controls, C0/C1 controls, and bidirectional override codepoints are removed or flattened before they can affect board, queue, TUI, or Markdown rendering.
 
@@ -700,8 +709,9 @@ Ticket IDs are path-derived and must match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`. Tick
 - `tracker ticket policy get <ID>`
 - `tracker ticket policy set <ID> [flags]`
 
-`ticket approve` records approval and, in `review_gate` mode, also moves the ticket to `done` in the
-same mutation. In `open`, `owner_gate`, and `dual_gate` modes, the approved ticket remains
+Moving to `in_review` requests review and releases the worker lease. A named agent reviewer gets one local notice per gate and reviewer. To return pending work, the reviewer or owner uses `ticket reject` with a reason.
+
+In `review_gate` mode, `ticket approve` completes the ticket in the same mutation. Resolve any other open gates first, including QA. If another gate remains, the approval fails without changing the ticket or the review gate. In `open`, `owner_gate`, and `dual_gate` modes, the approved ticket remains
 `in_review` until an actor allowed by the active completion policy runs `ticket complete`.
 
 ## Scheduled Work
@@ -712,13 +722,17 @@ same mutation. In `open`, `owner_gate`, and `dual_gate` modes, the approved tick
 - `tracker schedule history [--project <KEY>] [--from <RFC3339>] [--to <RFC3339>]`
 - `tracker schedule tick [--now <RFC3339>] --actor <ACTOR> --reason <TEXT>`
 
-`set` creates or replaces a one-time schedule and makes `--runner` the ticket assignee. Human runners receive the normal `ticket.schedule_triggered` notification when the schedule is ticked. Agent runners must reference an enabled agent profile; Atlas creates an agent wakeup and launches the configured argv only when that profile uses `agent auto` command mode. The default notify mode leaves a pending wakeup for explicit pickup.
+`set` takes a future instant and makes `--runner` the assignee. Reassignment changes the runner for pending work. A triggered entry keeps the runner recorded at the time of the trigger.
 
-The new `--at` instant must be strictly in the future. A past or current instant fails with exit 2 before the schedule or assignee changes. Existing schedules may become overdue and can then be processed by `tick`.
+`tick` handles due work once across the workspace. Run it from cron, launchd or another scheduler. In the browser, **Run due now** handles all due dates in the displayed project, or the whole workspace when unfiltered. Only `human:owner` can trigger agent schedules. Mixed batches report skipped tickets and continue with eligible reminders. If every item is denied, the command returns an error.
 
-`tick` is a one-shot, idempotent command. Run it from cron, launchd, or another scheduler; Atlas does not start a background daemon. A failed agent launch is recorded once as `ticket.schedule_failed` and does not retry until the ticket is rescheduled. `history` derives completion time and actor from existing immutable done events rather than maintaining a second completion record.
+A human reminder is `triggered` until a delivery receipt confirms notification. A missing receipt never triggers a second delivery. For agents, Atlas checks the profile again when due. Notify mode leaves a pending wakeup. Command mode runs the configured arguments from the workspace root. A failed launch or disabled agent requires rescheduling. If the lock is busy before triggering, the schedule stays pending for a later tick.
+
+`history` derives completion time and actor from existing done events.
 
 ## Relationships
+
+Parent IDs must exist and cannot refer back to the ticket itself. Atlas rejects dependency cycles. Run `tracker doctor` to locate invalid relationships on an existing board.
 
 - `tracker ticket link <ID> --blocks <OTHER_ID>`
 - `tracker ticket link <ID> --blocked-by <OTHER_ID>`
@@ -761,7 +775,7 @@ Search query terms:
 - `type=<TYPE>`
 - `project=<KEY>`
 - `assignee=<ACTOR>`
-- `label=<LABEL>`
+- `label=<LABEL>` matches one complete label. Underscores are literal.
 - `text~<TEXT>`; multi-word values can be written as `text~logout flow` or `text~"logout flow"`
 
 Examples:
@@ -809,7 +823,8 @@ Rules:
 - live bulk mutations require `--yes`
 - dry-run result text uses "would ..." language; live apply output uses applied-state verbs such as "moved", "updated", "completed", or "failed"
 - `--ticket` may be repeated
-- `--view` expands any saved board/search/queue/next view into ticket IDs in the same order the view returns them
+- `--view` uses the same filters and order as running the saved view. Queue and next views use an explicit `--actor`, then the actor saved on the view, then normal actor resolution.
+- The terminal applies the exact IDs from its preview. The web board lists failed IDs and reasons, leaving only those IDs in the retry form.
 - duplicate ticket IDs are deduplicated before the batch runs
 - `--override-deps` is owner-only and only applies to unsafe `move`, `request-review`, and `complete` batches
 - every committed per-ticket event carries the same `metadata.batch_id`
@@ -857,6 +872,8 @@ Rules:
 - `tracker automation delete <NAME>`
 - `tracker automation dry-run <NAME> --event-type <EVENT_TYPE> [--ticket <ID>] [--actor <ACTOR>]`
 - `tracker automation explain <NAME> --event-type <EVENT_TYPE> [--ticket <ID>] [--actor <ACTOR>]`
+
+If one matching rule fails, Atlas warns on stderr and continues evaluating the remaining rules. Check the ticket before retrying the original command.
 
 Supported automation actions:
 

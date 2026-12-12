@@ -74,17 +74,8 @@ func (s TicketStore) GetTicket(_ context.Context, id string) (contracts.TicketSn
 
 func (s TicketStore) UpdateTicket(_ context.Context, ticket contracts.TicketSnapshot) error {
 	ticket = contracts.NormalizeTicketSnapshot(ticket)
-	if strings.TrimSpace(ticket.ID) == "" {
-		return fmt.Errorf("ticket id is required")
-	}
-	if !contracts.IsValidTicketID(ticket.ID) {
-		return fmt.Errorf("%s", contracts.TicketIDValidationMessage())
-	}
-	if strings.TrimSpace(ticket.Project) == "" {
-		return fmt.Errorf("ticket project is required")
-	}
-	if !contracts.IsValidProjectKey(ticket.Project) {
-		return fmt.Errorf("%s", contracts.ProjectKeyValidationMessage())
+	if err := ticket.ValidateForCreate(); err != nil {
+		return fmt.Errorf("invalid ticket %s: %w", ticket.ID, err)
 	}
 	path := storage.TicketFile(s.RootDir, ticket.Project, ticket.ID)
 	if _, err := os.Stat(path); err != nil {
@@ -182,7 +173,9 @@ func (s TicketStore) SoftDeleteTicket(ctx context.Context, id string, actor cont
 	if err != nil {
 		return err
 	}
-	ticket.Status = contracts.StatusCanceled
+	if ticket.Status != contracts.StatusDone {
+		ticket.Status = contracts.StatusCanceled
+	}
 	ticket.Archived = true
 	timestamp := s.now()
 	ticket.UpdatedAt = timestamp

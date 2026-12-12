@@ -39,7 +39,7 @@ func runUpdateCommand(cmd *cobra.Command, _ []string) error {
 	skipAttestations, _ := cmd.Flags().GetBool("skip-attestations")
 
 	result, err := update.Run(cmd.Context(), update.Options{
-		CurrentVersion:   buildinfo.Version,
+		CurrentVersion:   buildinfo.Current().Version,
 		TargetVersion:    version,
 		CheckOnly:        checkOnly,
 		DryRun:           dryRun,

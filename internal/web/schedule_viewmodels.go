@@ -87,8 +87,9 @@ type ScheduleHistoryItem struct {
 }
 
 type TicketOption struct {
-	ID    string
-	Title string
+	ID       string
+	Title    string
+	Revision string `json:"-"`
 }
 
 type AgentOption struct {
@@ -96,9 +97,23 @@ type AgentOption struct {
 	Label string
 }
 
+func (s *Server) scheduleProject(ctx context.Context, r *http.Request) (string, error) {
+	project := firstNonEmpty(r.URL.Query().Get("project"), s.cfg.Project)
+	if project == "" {
+		return "", nil
+	}
+	if key, ok := s.canonicalProject(ctx, project); ok {
+		return key, nil
+	}
+	return "", apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("unknown schedule project %q", project))
+}
+
 func (s *Server) buildSchedulePage(ctx context.Context, r *http.Request) (SchedulePage, error) {
 	query := r.URL.Query()
-	project := firstNonEmpty(query.Get("project"), s.cfg.Project)
+	project, err := s.scheduleProject(ctx, r)
+	if err != nil {
+		return SchedulePage{}, err
+	}
 	selected, err := s.selectedScheduleDate(query.Get("date"))
 	home, board, schedulePath, newTicket, prefix := s.navPaths()
 	page := SchedulePage{
@@ -304,7 +319,7 @@ func (s *Server) scheduleTicketOptions(ctx context.Context, project string) ([]T
 		if contracts.IsTerminalStatus(ticket.Status) {
 			continue
 		}
-		items = append(items, TicketOption{ID: ticket.ID, Title: ticket.Title})
+		items = append(items, TicketOption{ID: ticket.ID, Title: ticket.Title, Revision: TicketRevision(ticket)})
 	}
 	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
 	return items, nil
@@ -341,7 +356,9 @@ func scheduleStateLabel(state service.ScheduleState) string {
 	case service.ScheduleStateAgentLaunched:
 		return "Agent launched"
 	case service.ScheduleStateNotified:
-		return "Human notified"
+		return "Reminder delivered"
+	case service.ScheduleStateTriggered:
+		return "Triggered"
 	case service.ScheduleStateAcknowledged:
 		return "Acknowledged"
 	case service.ScheduleStateFailed:

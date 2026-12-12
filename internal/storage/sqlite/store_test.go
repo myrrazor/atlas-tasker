@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,7 +51,7 @@ func TestApplyEventQueryHistoryBoardAndSearch(t *testing.T) {
 		Type:          contracts.TicketTypeTask,
 		Status:        contracts.StatusReady,
 		Priority:      contracts.PriorityHigh,
-		Labels:        []string{"cli"},
+		Labels:        []string{"cli", "real-data", "progress-50", "with_underscore", "100%"},
 		Assignee:      contracts.Actor("agent:builder-1"),
 		CreatedAt:     now,
 		UpdatedAt:     now,
@@ -106,6 +107,12 @@ func TestApplyEventQueryHistoryBoardAndSearch(t *testing.T) {
 	}
 	if len(search) != 1 || search[0].ID != "APP-1" {
 		t.Fatalf("unexpected search results: %#v", search)
+	}
+	for label, want := range map[string]int{"real_data": 0, "progress%": 0, "with_underscore": 1, "100%": 1, "CLI": 0} {
+		got, err := store.QuerySearch(ctx, contracts.SearchQuery{Terms: []contracts.SearchTerm{{Kind: contracts.SearchTermLabel, Value: label}}})
+		if err != nil || len(got) != want {
+			t.Fatalf("label %q: got %d, want %d, err %v", label, len(got), want, err)
+		}
 	}
 	projected, err := store.QueryTicket(ctx, ticket.ID)
 	if err != nil {
@@ -475,5 +482,38 @@ func TestQueryCommentCountsAcrossChunks(t *testing.T) {
 	}
 	if len(counts) != 3 {
 		t.Fatalf("expected only commented tickets in result, got %d entries", len(counts))
+	}
+}
+
+func TestReplayReportsInvalidStoredSnapshotBeforeNewerValidEdit(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	tickets := mdstore.TicketStore{RootDir: root}
+	events := &eventstore.Log{RootDir: root}
+	store, err := Open(filepath.Join(storage.TrackerDir(root), "index.sqlite"), tickets, events)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	event := seedTicket(t, root, tickets, events, "APP-1", 1, time.Now().UTC())
+	if err := store.ApplyEvent(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	invalid := event.Payload.(contracts.TicketSnapshot)
+	invalid.Title = ""
+	event.Type, event.EventID, event.Payload = contracts.EventTicketUpdated, 2, invalid
+	if err := events.AppendEvent(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	invalid.Title = "Valid again"
+	event.EventID, event.Payload = 3, invalid
+	if err := events.AppendEvent(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Rebuild(ctx, ""); err == nil || !strings.Contains(err.Error(), "APP-1 in APP event 2") || !strings.Contains(err.Error(), "title") {
+		t.Fatalf("missing replay diagnostic: %v", err)
+	}
+	if ticket, err := store.QueryTicket(ctx, "APP-1"); err != nil || ticket.Title != "Ticket APP-1" {
+		t.Fatalf("expected failed rebuild to preserve the old projection, got %q, %v", ticket.Title, err)
 	}
 }

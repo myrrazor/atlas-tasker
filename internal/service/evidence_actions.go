@@ -297,6 +297,10 @@ func buildHandoffPacket(ctx context.Context, root string, run contracts.RunSnaps
 	}
 	for _, item := range evidence {
 		packet.EvidenceLinks = append(packet.EvidenceLinks, item.EvidenceID)
+		if item.Type == contracts.EvidenceTypeTestResult {
+			result := strings.Join(compactStrings([]string{item.Title, item.Body}), " — ")
+			packet.Tests = append(packet.Tests, firstNonEmpty(result, item.EvidenceID))
+		}
 	}
 	scm := SCMService{Root: root}
 	refs, _ := scm.TicketRefs(ctx, ticket.ID)
@@ -304,12 +308,7 @@ func buildHandoffPacket(ctx context.Context, root string, run contracts.RunSnaps
 		packet.CommitRefs = append(packet.CommitRefs, ref.Hash)
 	}
 	if strings.TrimSpace(run.WorktreePath) != "" {
-		if changed, err := scm.gitOutput(ctx, "-C", run.WorktreePath, "diff", "--name-only", "HEAD"); err == nil {
-			packet.ChangedFiles = append(packet.ChangedFiles, compactStrings(strings.Split(strings.TrimSpace(changed), "\n"))...)
-		}
-		if status, err := scm.gitOutput(ctx, "-C", run.WorktreePath, "status", "--short"); err == nil {
-			packet.Tests = append(packet.Tests, compactStrings(strings.Split(strings.TrimSpace(status), "\n"))...)
-		}
+		packet.ChangedFiles, _ = (SCMService{Root: run.WorktreePath}).ChangedFiles(ctx)
 	}
 	if packet.StatusSummary == "" {
 		packet.StatusSummary = ticket.Title

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/config"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
 	"github.com/myrrazor/atlas-tasker/internal/storage"
@@ -18,6 +20,103 @@ import (
 	mdstore "github.com/myrrazor/atlas-tasker/internal/storage/markdown"
 	sqlitestore "github.com/myrrazor/atlas-tasker/internal/storage/sqlite"
 )
+
+func TestDispatchRunChecksTicketBlockersBeforeWriting(t *testing.T) {
+	for _, tc := range []struct {
+		name, code string
+		status     contracts.Status
+	}{
+		{"done", "ticket_status_ineligible", contracts.StatusDone},
+		{"canceled", "ticket_status_ineligible", contracts.StatusCanceled},
+		{"dependency", "blocked_dependency", contracts.StatusReady},
+		{"gate", "open_gate_prevents_dispatch", contracts.StatusReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, ctx, _, tickets, actions := setupRunActionTest(t)
+			seedTicketAndAgent(t, ctx, root, tickets, actions)
+			ticket := scheduleTestTicket("APP-2", tc.status, actions.now())
+			switch tc.name {
+			case "dependency":
+				ticket.BlockedBy = []string{"APP-1"}
+			case "gate":
+				ticket.OpenGateIDs = []string{"gate_1"}
+			}
+			if err := tickets.CreateTicket(ctx, ticket); err != nil {
+				t.Fatal(err)
+			}
+			query := NewQueryService(root, actions.Projects, tickets, actions.Events, actions.Projection, actions.Clock)
+			suggestion, err := query.DispatchSuggest(ctx, ticket.ID)
+			if err != nil || suggestion.AutoRouteAgentID != "" || len(suggestion.Suggestions) != 1 || suggestion.Suggestions[0].Eligible || !slices.Contains(suggestion.Suggestions[0].ReasonCodes, tc.code) {
+				t.Fatalf("unexpected preview: %#v err=%v", suggestion, err)
+			}
+			if _, err := actions.DispatchRun(ctx, ticket.ID, "agent:builder-1", contracts.RunKindWork, "human:owner", "dispatch"); apperr.CodeOf(err) != apperr.CodeConflict || !strings.Contains(err.Error(), tc.code) {
+				t.Fatalf("named dispatch missed %s: %v", tc.code, err)
+			}
+			if _, err := actions.AutoDispatchRun(ctx, ticket.ID, "human:owner", "dispatch"); apperr.CodeOf(err) != apperr.CodeConflict {
+				t.Fatalf("auto dispatch missed %s: %v", tc.code, err)
+			}
+			if runs, err := actions.Runs.ListRuns(ctx, ""); err != nil || len(runs) != 0 {
+				t.Fatalf("unexpected runs: %#v err=%v", runs, err)
+			}
+			if gates, err := actions.Gates.ListGates(ctx, ticket.ID); err != nil || len(gates) != 0 {
+				t.Fatalf("unexpected gates: %#v err=%v", gates, err)
+			}
+			if dirs, err := os.ReadDir(filepath.Dir(storage.RuntimeDir(root, "run_1"))); len(dirs) > 0 || err != nil && !os.IsNotExist(err) {
+				t.Fatalf("unexpected runtime artifacts: %v err=%v", dirs, err)
+			}
+		})
+	}
+}
+
+func TestRunTerminalRetryAndCleanedHandoff(t *testing.T) {
+	root, ctx, _, tickets, actions := setupRunActionTest(t)
+	seedTicketAndAgent(t, ctx, root, tickets, actions)
+	result, err := actions.DispatchRun(ctx, "APP-1", "builder-1", contracts.RunKindWork, "human:owner", "dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := actions.StartRun(ctx, result.RunID, "human:owner", "start", "working"); err != nil {
+		t.Fatal(err)
+	}
+	eventCount := func() int {
+		t.Helper()
+		events, err := actions.Events.StreamEvents(ctx, "APP", 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(events)
+	}
+	failed, err := actions.FailRun(ctx, result.RunID, "human:owner", "fail", "original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := eventCount()
+	actions.Clock = func() time.Time { return failed.CompletedAt.Add(time.Hour) }
+	retry, err := actions.FailRun(ctx, result.RunID, "human:owner", "retry", "replacement")
+	if err != nil || !retry.CompletedAt.Equal(failed.CompletedAt) || retry.Summary != failed.Summary || eventCount() != count {
+		t.Fatalf("retry changed terminal result: %#v err=%v", retry, err)
+	}
+	cleaned, err := actions.CleanupRun(ctx, result.RunID, false, "human:owner", "cleanup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	count = eventCount()
+	retry, err = actions.FailRun(ctx, result.RunID, "human:owner", "retry after cleanup", "replacement")
+	if err != nil || retry.Status != cleaned.Status || retry.Result != failed.Result || eventCount() != count {
+		t.Fatalf("retry changed a cleaned run: %#v err=%v", retry, err)
+	}
+	_, err = actions.CreateHandoff(ctx, result.RunID, "human:owner", "retry", nil, nil, "", contracts.GateKindReview, "")
+	if apperr.CodeOf(err) != apperr.CodeConflict || eventCount() != count {
+		t.Fatalf("expected handoff conflict without events, got %v", err)
+	}
+	run, err := actions.Runs.LoadRun(ctx, result.RunID)
+	if err != nil || run.Status != cleaned.Status || run.Result != failed.Result || runIsActive(run.Status) {
+		t.Fatalf("handoff revived a terminal run: %#v err=%v", run, err)
+	}
+	if gates, err := actions.Gates.ListGates(ctx, "APP-1"); err != nil || len(gates) != 0 {
+		t.Fatalf("unexpected gates: %#v err=%v", gates, err)
+	}
+}
 
 func TestDispatchRunConcurrentSingleWinner(t *testing.T) {
 	root, ctx, _, ticketStore, actions := setupRunActionTest(t)

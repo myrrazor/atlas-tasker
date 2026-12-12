@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -173,5 +174,33 @@ func TestStreamEventsUsesLamportOrdering(t *testing.T) {
 	}
 	if events[0].EventUID != "evt-b" || events[1].EventUID != "evt-a" {
 		t.Fatalf("expected logical clock ordering, got %#v", events)
+	}
+}
+
+func TestAppendAfterLargeRecordWithoutFinalNewline(t *testing.T) {
+	log := &Log{RootDir: t.TempDir()}
+	ctx := context.Background()
+	event := contracts.Event{
+		EventID: 1, Project: "APP", TicketID: "APP-1", Timestamp: time.Now().UTC(),
+		Type: contracts.EventTicketCreated, Actor: "human:owner", Reason: strings.Repeat("abc", 30000),
+	}
+	raw, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := storage.EventsDir(log.RootDir)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, event.Timestamp.Format("2006-01")+".jsonl"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	event.EventID, event.Type, event.Reason = 2, contracts.EventTicketUpdated, "next"
+	if err := log.AppendEvent(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	got, err := log.StreamEvents(ctx, "APP", 0)
+	if err != nil || len(got) != 2 || len(got[0].Reason) != 90000 || got[1].Reason != "next" {
+		t.Fatalf("unexpected event history: %d records, %v", len(got), err)
 	}
 }

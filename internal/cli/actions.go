@@ -427,7 +427,12 @@ func refuseNestedWorkspaceInit(root string) error {
 }
 
 func ensureInitArtifacts(root string) (initResult, error) {
-	res, err := app.ScaffoldWorkspace(root, app.ScaffoldOptions{Now: defaultNow, GitMode: app.GitModeShared})
+	a, err := openApp()
+	if err != nil {
+		return initResult{}, err
+	}
+	defer func() { _ = a.Close() }()
+	res, err := app.ScaffoldWorkspace(root, app.ScaffoldOptions{Now: defaultNow, DefaultGitMode: a.Settings().GitMode})
 	if err != nil {
 		return initResult{}, err
 	}

@@ -2,7 +2,10 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +39,7 @@ func ToolSpecs() []ToolSpec {
 		readTool("atlas.goal.brief", "Read a pasteable goal brief for a ticket or run.", readProfiles, objectSchema([]string{"target"}, map[string]any{"target": stringProp("Ticket ID or run ID.")}), "ActionService.GoalBrief", goalBriefTool),
 		readTool("atlas.search", "Search tickets with Atlas query syntax.", readProfiles, objectSchema([]string{"query"}, mergeProps(commonReadProps(), map[string]any{"query": stringProp("Atlas ticket search query.")})), "QueryService.Search", searchTool),
 		readTool("atlas.context", "Read workspace identity, managed-mode policy, assigned work, and backup health.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), map[string]any{"project": stringProp("Optional project key."), "actor": stringProp("Optional Atlas actor for this integration.")})), "QueryService.ManagedModeView", contextTool),
-		readTool("atlas.status", "Read a fresh workspace, project, ticket, agent, or run status with compact Markdown. Use format=chat when answering in Discord, Grokbot, or another ANSI chat stream.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), map[string]any{"scope": stringProp("Optional scope: workspace, project, ticket, agent, or run."), "project": stringProp("Optional project key."), "ticket_id": stringProp("Optional ticket ID for ticket scope."), "agent_id": stringProp("Optional agent ID for agent scope."), "run_id": stringProp("Optional run ID for run scope."), "actor": stringProp("Optional Atlas actor."), "format": stringProp("Presentation: markdown (default, ANSI-free) or chat (Discord/Grokbot paste-ready ```ansi block).")})), "QueryService.Board", wrapStatusTool),
+		readTool("atlas.status", "Read a fresh workspace, project, ticket, agent, or run status with compact Markdown. Use format=chat when answering in Discord, Grokbot, or another ANSI chat stream.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), groupedReadProps("cursor_by_status", "Pass the entire pagination.board.next_cursor_by_status map."), map[string]any{"scope": stringProp("Optional scope: workspace, project, ticket, agent, or run."), "project": stringProp("Optional project key."), "ticket_id": stringProp("Optional ticket ID for ticket scope."), "agent_id": stringProp("Optional agent ID for agent scope."), "run_id": stringProp("Optional run ID for run scope."), "actor": stringProp("Optional Atlas actor."), "format": stringProp("Presentation: markdown (default, ANSI-free) or chat (Discord/Grokbot paste-ready ```ansi block).")})), "QueryService.Board", wrapStatusTool),
 		readTool("atlas.backup.status", "Read automatic backup health without target URLs, credentials, or mutation.", readProfiles, objectSchema(nil, map[string]any{}), "QueryService.AutoBackupStatus", backupStatusTool),
 		readTool("atlas.board", "Read the board grouped by status. The default page is 10 cards per column; next_cursor_by_status pages the rest. Use format=chat when answering in Discord, Grokbot, or another ANSI chat stream.", readProfiles, objectSchema(nil, mergeProps(groupedReadProps("cursor_by_status", "Optional per-status cursors keyed by Atlas status."), map[string]any{"project": stringProp("Optional project key."), "assignee": stringProp("Optional assignee actor."), "type": stringProp("Optional ticket type."), "format": stringProp("Presentation: markdown (default, ANSI-free), chat (Discord/Grokbot paste-ready ```ansi block), or html (self-contained board fragment).")})), "QueryService.Board", boardTool),
 		readTool("atlas.ticket.view", "Read one ticket detail view.", readProfiles, objectSchema([]string{"ticket_id"}, map[string]any{"ticket_id": stringProp("Ticket ID.")}), "QueryService.TicketDetail", ticketViewTool),
@@ -74,7 +77,7 @@ func ToolSpecs() []ToolSpec {
 		writeTool("atlas.ticket.release", ClassWorkflow, workflowProfiles, false, "Release a ticket lease.", objectSchema([]string{"ticket_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID.")})), "ActionService.ReleaseTicket", "ticket_id", ticketReleaseTool),
 		writeTool("atlas.ticket.heartbeat", ClassWorkflow, workflowProfiles, false, "Extend an active ticket lease held by the actor.", objectSchema([]string{"ticket_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID.")})), "ActionService.HeartbeatTicket", "ticket_id", ticketHeartbeatTool),
 		writeTool("atlas.ticket.move", ClassWorkflow, workflowProfiles, false, "Move a ticket among non-terminal workflow statuses.", objectSchema([]string{"ticket_id", "status", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID."), "status": stringProp("Target status."), "override_deps": boolProp("Owner-only dependency override.")})), "ActionService.MoveTicket", "ticket_id", ticketMoveTool),
-		writeTool("atlas.ticket.create", ClassWorkflow, workflowProfiles, false, "Create a ticket.", objectSchema([]string{"project", "title", "type", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"project": stringProp("Project key."), "title": stringProp("Ticket title."), "type": stringProp("Ticket type: epic, task, bug, or subtask."), "status": stringProp("Optional initial status."), "priority": stringProp("Optional priority."), "parent": stringProp("Optional parent ticket ID."), "labels": stringArrayProp("Optional labels."), "assignee": stringProp("Optional assignee actor."), "reviewer": stringProp("Optional reviewer actor."), "description": stringProp("Optional description."), "acceptance": stringArrayProp("Optional acceptance criteria."), "template": stringProp("Optional template name."), "protected": boolProp("Mark the ticket as protected."), "sensitive": boolProp("Mark the ticket as sensitive.")})), "ActionService.CreateTrackedTicket", "project", ticketCreateTool),
+		writeTool("atlas.ticket.create", ClassWorkflow, workflowProfiles, false, "Create a ticket.", objectSchema([]string{"project", "title", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"project": stringProp("Project key."), "title": stringProp("Ticket title."), "type": stringProp("Ticket type: epic, task, bug, or subtask. Required unless the template supplies it."), "status": stringProp("Optional initial status."), "priority": stringProp("Optional priority."), "parent": stringProp("Optional parent ticket ID."), "labels": stringArrayProp("Optional labels."), "assignee": stringProp("Optional assignee actor."), "reviewer": stringProp("Optional reviewer actor."), "description": stringProp("Optional description."), "acceptance": stringArrayProp("Optional acceptance criteria."), "template": stringProp("Workspace template. Fills missing creation fields, including review defaults."), "protected": boolProp("Mark the ticket as protected."), "sensitive": boolProp("Mark the ticket as sensitive.")})), "ActionService.CreateTrackedTicket", "project", ticketCreateTool),
 		writeTool("atlas.ticket.edit", ClassWorkflow, workflowProfiles, false, "Edit ordinary ticket fields in one tracked mutation.", objectSchema([]string{"ticket_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID."), "title": stringProp("New ticket title."), "description": stringProp("New description; an empty string clears it."), "acceptance": stringArrayProp("New acceptance criteria; an empty array clears them."), "priority": stringProp("New priority: low, medium, high, or critical."), "labels": stringArrayProp("Replacement labels; an empty array clears them."), "assignee": stringProp("New assignee actor; an empty string clears it."), "reviewer": stringProp("New reviewer actor; an empty string clears it.")})), "ActionService.MutateTrackedTicket", "ticket_id", ticketEditTool),
 		writeTool("atlas.ticket.assign", ClassWorkflow, workflowProfiles, false, "Set a ticket assignee.", objectSchema([]string{"ticket_id", "assignee", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID."), "assignee": stringProp("Assignee actor.")})), "ActionService.AssignTicket", "ticket_id", ticketAssignTool),
 		writeTool("atlas.ticket.priority", ClassWorkflow, workflowProfiles, false, "Set a ticket priority.", objectSchema([]string{"ticket_id", "priority", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID."), "priority": stringProp("Priority: low, medium, high, or critical.")})), "ActionService.MutateTrackedTicket", "ticket_id", ticketPriorityTool),
@@ -85,7 +88,7 @@ func ToolSpecs() []ToolSpec {
 		writeTool("atlas.ticket.approve", ClassWorkflow, workflowProfiles, false, "Approve a ticket in review.", objectSchema([]string{"ticket_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID."), "override_deps": boolProp("Owner-only dependency override.")})), "ActionService.ApproveTicket", "ticket_id", ticketApproveTool),
 		writeTool("atlas.ticket.reject", ClassWorkflow, workflowProfiles, false, "Reject a ticket in review.", objectSchema([]string{"ticket_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID.")})), "ActionService.RejectTicket", "ticket_id", ticketRejectTool),
 		writeTool("atlas.ticket.complete", ClassWorkflow, workflowProfiles, false, "Complete an approved ticket, or close in-progress work when completion_mode is open.", objectSchema([]string{"ticket_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"ticket_id": stringProp("Ticket ID."), "override_deps": boolProp("Owner-only dependency override.")})), "ActionService.CompleteTicket", "ticket_id", ticketCompleteTool),
-		writeTool("atlas.agent.create", ClassWorkflow, workflowProfiles, false, "Create an agent profile.", objectSchema([]string{"agent_id", "name", "provider", "actor", "reason"}, mergeProps(actorReasonProps(), agentProfileProps(true))), "ActionService.SaveAgentProfile", "agent_id", agentCreateTool),
+		writeTool("atlas.agent.create", ClassWorkflow, workflowProfiles, false, "Create an agent profile.", objectSchema([]string{"agent_id", "name", "provider", "actor", "reason"}, mergeProps(actorReasonProps(), agentProfileProps(true))), "ActionService.CreateAgentProfile", "agent_id", agentCreateTool),
 		writeTool("atlas.agent.edit", ClassWorkflow, workflowProfiles, false, "Edit an agent profile.", objectSchema([]string{"agent_id", "actor", "reason"}, mergeProps(actorReasonProps(), agentProfileProps(false))), "ActionService.SaveAgentProfile", "agent_id", agentEditTool),
 		writeTool("atlas.agent.enable", ClassWorkflow, workflowProfiles, false, "Enable an agent profile.", objectSchema([]string{"agent_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"agent_id": stringProp("Agent ID.")})), "ActionService.SetAgentEnabled", "agent_id", agentEnableTool),
 		writeTool("atlas.agent.disable", ClassWorkflow, workflowProfiles, false, "Disable an agent profile.", objectSchema([]string{"agent_id", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"agent_id": stringProp("Agent ID.")})), "ActionService.SetAgentEnabled", "agent_id", agentDisableTool),
@@ -295,16 +298,12 @@ func goalBriefTool(tc ToolContext, args map[string]any) (any, error) {
 }
 
 func searchTool(tc ToolContext, args map[string]any) (any, error) {
-	if tc.Server.Workspace == nil {
-		machine, err := requireMachine(tc)
-		if err != nil {
-			return nil, err
-		}
-		return machine.Search(tc.Context, appSearchOptions(args, tc.Server.Options.MaxItems))
-	}
-	query, err := contracts.ParseSearchQuery(stringArg(args, "query"))
+	query, err := contracts.ParseSearchQueryFlexible(stringArg(args, "query"))
 	if err != nil {
-		return nil, err
+		return nil, apperr.New(apperr.CodeInvalidInput, err.Error())
+	}
+	if tc.Server.Workspace == nil {
+		return machineSearch(tc, args)
 	}
 	items, err := tc.Server.Workspace.Queries.Search(tc.Context, query)
 	if err != nil {
@@ -327,6 +326,8 @@ func boardTool(tc ToolContext, args map[string]any) (any, error) {
 			return nil, apperr.New(apperr.CodeNotFound, fmt.Sprintf("unknown project %q; known projects: %s", project, strings.Join(keys, ", ")))
 		}
 		project = ref.Key
+		args = maps.Clone(args)
+		args["project"] = project
 	}
 	if _, ok := args["limit"]; ok && args["limit"] != nil && intArg(args, "limit", 0) <= 0 {
 		return nil, apperr.New(apperr.CodeInvalidInput, "limit must be a positive integer")
@@ -414,13 +415,21 @@ func boardCallLimit(args map[string]any, maxItems int) int {
 }
 
 func assembleBoardPayload(tc ToolContext, args map[string]any, full map[contracts.Status][]contracts.TicketSnapshot, limit int) (map[string]any, error) {
+	board, paged := compactBoardPage(stringArg(args, "project"), full, args, limit, tc.Server.Options.MaxItems)
+	if err := finishBoardPayload(tc, args, paged, board); err != nil {
+		return nil, err
+	}
+	return paged, nil
+}
+
+func compactBoardPage(project string, full map[contracts.Status][]contracts.TicketSnapshot, args map[string]any, limit, maxItems int) (render.CompactBoard, map[string]any) {
 	pagedArgs := make(map[string]any, len(args)+1)
 	for key, value := range args {
 		pagedArgs[key] = value
 	}
 	pagedArgs["limit"] = limit
 	view := service.BoardViewModel{Board: contracts.BoardView{Columns: cloneBoardColumns(full)}}
-	paged := paginateBoard(view, pagedArgs, tc.Server.Options.MaxItems)
+	paged := paginateBoard(view, pagedArgs, maxItems)
 	cursors, _ := paged["next_cursor_by_status"].(map[string]string)
 	totals := map[string]int{}
 	remaining := map[string]int{}
@@ -430,12 +439,9 @@ func assembleBoardPayload(tc ToolContext, args map[string]any, full map[contract
 	for status, page := range paged["pages_by_status"].(map[string]map[string]any) {
 		remaining[status], _ = page["remaining"].(int)
 	}
-	board := render.NewCompactBoard(stringArg(args, "project"), view.Board.Columns, limit, cursors)
+	board := render.NewCompactBoard(project, view.Board.Columns, limit, cursors)
 	render.RestoreColumnTotals(&board, totals, remaining)
-	if err := finishBoardPayload(tc, args, paged, board); err != nil {
-		return nil, err
-	}
-	return paged, nil
+	return board, paged
 }
 
 func finishBoardPayload(tc ToolContext, args map[string]any, paged map[string]any, board render.CompactBoard) error {
@@ -804,6 +810,22 @@ func ticketCreateTool(tc ToolContext, args map[string]any) (any, error) {
 		Protected:          boolArg(args, "protected"),
 		Sensitive:          boolArg(args, "sensitive"),
 	}
+	var warnings []string
+	if ticket.Template != "" {
+		template, err := tc.Server.Workspace.Queries.Template(tc.Context, ticket.Template)
+		switch {
+		case err == nil:
+			template.ApplyDefaults(&ticket)
+		case errors.Is(err, os.ErrNotExist) && ticket.Type != "":
+			// Earlier MCP clients could use a template name as metadata only.
+			warnings = append(warnings, "template_not_found: stored the name only, no template defaults were applied")
+		default:
+			return nil, apperr.Wrap(apperr.CodeInvalidInput, err, "cannot load ticket template %q", ticket.Template)
+		}
+	}
+	if !ticket.Type.IsValid() {
+		return nil, apperr.New(apperr.CodeInvalidInput, "a valid type is required unless the template supplies it")
+	}
 	created, err := tc.Server.Workspace.Actions.CreateTrackedTicket(tc.Context, ticket, contracts.Actor(tc.Actor), tc.Reason)
 	if err != nil {
 		return nil, err
@@ -815,7 +837,10 @@ func ticketCreateTool(tc ToolContext, args map[string]any) (any, error) {
 		strings.Join(ticket.AcceptanceCriteria, "\n"),
 	}, "\n"))
 	if len(findings) > 0 {
-		out["warnings"] = []string{"secret_like_content:" + strings.Join(findings, ",")}
+		warnings = append(warnings, "secret_like_content:"+strings.Join(findings, ","))
+	}
+	if len(warnings) > 0 {
+		out["warnings"] = warnings
 	}
 	return out, nil
 }
@@ -975,7 +1000,7 @@ func agentCreateTool(tc ToolContext, args map[string]any) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return tc.Server.Workspace.Actions.SaveAgentProfile(tc.Context, profile, contracts.Actor(tc.Actor), tc.Reason)
+	return tc.Server.Workspace.Actions.CreateAgentProfile(tc.Context, profile, contracts.Actor(tc.Actor), tc.Reason)
 }
 
 func agentEditTool(tc ToolContext, args map[string]any) (any, error) {
@@ -1325,6 +1350,9 @@ func paginateBoard(view service.BoardViewModel, args map[string]any, maxItems in
 	hasMore := false
 	for status, tickets := range view.Board.Columns {
 		incoming := cursors[string(status)]
+		if len(cursors) == 0 {
+			incoming = stringArg(args, "cursor")
+		}
 		var page pageResult
 		next := ""
 		remaining := 0

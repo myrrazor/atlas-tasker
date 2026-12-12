@@ -57,8 +57,10 @@ revision so saving reports a conflict instead of overwriting newer work.
 
 ## Create or attach a board
 
-**Initialize board** creates a workspace. **Find existing** attaches one. The
-browser never posts a raw filesystem path as the init/register target.
+**Initialize board** creates and registers a workspace so Home can open it.
+This applies even when automatic registration is off for CLI initialization.
+The machine setting stays unchanged. **Find existing** attaches a workspace.
+The browser never posts a raw filesystem path as the init/register target.
 
 1. **Atlas boards (default).** Pick the Atlas-owned boards location and a
    relative folder. Optional project key/name. Home creates under that root. It
@@ -112,10 +114,11 @@ directory with other files, initialize explicitly with `tracker init` first.
 ## Everyday tickets
 
 On `/w/<id>/projects/<key>` you can create a project, then create, edit, assign,
-claim, release, comment, link, review, cancel, and archive tickets. Archive is
-the same as `tracker ticket archive` (`ticket delete` is an alias): canceled +
-archived, history kept, **no restore**. Show archived work with `?archived=1`.
-Cancel is a status move, not archive. Errors keep typed values. Stale edits
+claim, release, comment, link, review, cancel, and archive tickets. Archiving
+keeps completed tickets `done` so their dependents stay unblocked. Unfinished
+tickets become `canceled`. Both `tracker ticket archive` and its alias
+`ticket delete` keep history. **There is no restore.** Show archived work with
+`?archived=1`. Cancel leaves the ticket visible. Errors keep typed values. Stale edits
 conflict. Read-only disables mutations.
 
 ## Workspaces and the registry

@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -20,6 +22,8 @@ const (
 	ScheduleStateDue           ScheduleState = "due"
 	ScheduleStateOverdue       ScheduleState = "overdue"
 	ScheduleStateNotified      ScheduleState = "notified"
+	ScheduleStateTriggered     ScheduleState = "triggered"
+	ScheduleStateSkipped       ScheduleState = "skipped"
 	ScheduleStateAgentReady    ScheduleState = "agent_ready"
 	ScheduleStateAgentLaunched ScheduleState = "agent_launched"
 	ScheduleStateAcknowledged  ScheduleState = "acknowledged"
@@ -38,13 +42,14 @@ type ScheduleQuery struct {
 
 // ScheduleEntry joins a ticket schedule with its runner and wakeup state.
 type ScheduleEntry struct {
-	Ticket     contracts.TicketSnapshot `json:"ticket"`
-	Runner     contracts.Actor          `json:"runner"`
-	RunnerKind string                   `json:"runner_kind"`
-	Agent      *contracts.AgentProfile  `json:"agent,omitempty"`
-	Wakeup     *AgentWakeup             `json:"wakeup,omitempty"`
-	State      ScheduleState            `json:"state"`
-	Overdue    bool                     `json:"overdue"`
+	Ticket        contracts.TicketSnapshot `json:"ticket"`
+	Runner        contracts.Actor          `json:"runner"`
+	RunnerKind    string                   `json:"runner_kind"`
+	Agent         *contracts.AgentProfile  `json:"agent,omitempty"`
+	Wakeup        *AgentWakeup             `json:"wakeup,omitempty"`
+	State         ScheduleState            `json:"state"`
+	Overdue       bool                     `json:"overdue"`
+	DeliveryError string                   `json:"delivery_error,omitempty"`
 }
 
 // CompletionEntry is a ticket completion derived from the append-only event log.
@@ -65,17 +70,19 @@ type ScheduleView struct {
 
 // ScheduleTickEntry reports one reminder or agent wakeup handled by a tick.
 type ScheduleTickEntry struct {
-	TicketID string          `json:"ticket_id"`
-	Runner   contracts.Actor `json:"runner"`
-	State    ScheduleState   `json:"state"`
-	WakeupID string          `json:"wakeup_id,omitempty"`
-	Error    string          `json:"error,omitempty"`
+	TicketID   string          `json:"ticket_id"`
+	Runner     contracts.Actor `json:"runner"`
+	State      ScheduleState   `json:"state"`
+	WakeupID   string          `json:"wakeup_id,omitempty"`
+	Error      string          `json:"error,omitempty"`
+	triggerUID string
 }
 
 // ScheduleTickResult reports every due schedule considered by a tick.
 type ScheduleTickResult struct {
 	At      time.Time           `json:"at"`
 	Entries []ScheduleTickEntry `json:"entries"`
+	Skipped int                 `json:"skipped,omitempty"`
 }
 
 // SetTicketSchedule creates or replaces a ticket's one-time schedule. The
@@ -161,41 +168,77 @@ func (s *QueryService) Schedule(ctx context.Context, query ScheduleQuery) (Sched
 	if err := validateScheduleQuery(query); err != nil {
 		return ScheduleView{}, err
 	}
-	entries, err := s.scheduleEntries(ctx, query)
+	triggers := make(map[string]contracts.Event)
+	history, err := s.completionHistory(ctx, query, triggers)
 	if err != nil {
 		return ScheduleView{}, err
 	}
-	history, err := s.CompletionHistory(ctx, query)
+	entries, err := s.scheduleEntries(ctx, query, triggers)
 	if err != nil {
 		return ScheduleView{}, err
 	}
 	return ScheduleView{GeneratedAt: s.now(), Entries: entries, History: history}, nil
 }
 
-func (s *QueryService) scheduleEntries(ctx context.Context, query ScheduleQuery) ([]ScheduleEntry, error) {
+// ScheduleRunner returns the live assignee until a schedule fires, then the
+// runner from the matching trigger. Missing history cannot confirm a runner.
+func ScheduleRunner(ticket contracts.TicketSnapshot, trigger contracts.Event) contracts.Actor {
+	if ticket.Schedule == nil || ticket.Schedule.TriggeredAt.IsZero() {
+		return ticket.Assignee
+	}
+	if trigger.TicketID != ticket.ID || (trigger.Type != contracts.EventTicketScheduleTriggered && trigger.Type != contracts.EventTicketScheduleFailed) {
+		return ""
+	}
+	var snapshot struct {
+		Ticket contracts.TicketSnapshot `json:"ticket"`
+		Runner contracts.Actor          `json:"runner"`
+	}
+	raw, err := json.Marshal(trigger.Payload)
+	if err != nil || json.Unmarshal(raw, &snapshot) != nil || !sameSchedule(snapshot.Ticket.Schedule, ticket.Schedule) ||
+		!snapshot.Ticket.Schedule.TriggeredAt.Equal(ticket.Schedule.TriggeredAt) {
+		return ""
+	}
+	if snapshot.Runner != "" {
+		return snapshot.Runner
+	}
+	return snapshot.Ticket.Assignee // legacy trigger
+}
+
+func (s *QueryService) scheduleEntries(ctx context.Context, query ScheduleQuery, triggers map[string]contracts.Event) ([]ScheduleEntry, error) {
 	tickets, err := s.Tickets.ListTickets(ctx, contracts.TicketListOptions{Project: strings.TrimSpace(query.Project), IncludeArchived: true})
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]ScheduleEntry, 0)
 	wakeups := AgentWakeupStore{Root: s.Root}
+	var deliveries map[string]ScheduleTickEntry
 	for _, ticket := range tickets {
 		if ticket.Schedule == nil || !timeInScheduleRange(ticket.Schedule.At, query) {
 			continue
 		}
-		entry := ScheduleEntry{Ticket: ticket, Runner: ticket.Assignee, RunnerKind: "human"}
-		if strings.HasPrefix(string(ticket.Assignee), "agent:") {
+		trigger := triggers[ticket.ID]
+		entry := ScheduleEntry{Ticket: ticket, Runner: ScheduleRunner(ticket, trigger), RunnerKind: "human"}
+		if strings.HasPrefix(string(entry.Runner), "agent:") || ticket.Schedule.WakeupID != "" {
 			entry.RunnerKind = "agent"
-			if agent, loadErr := s.Agents.LoadAgent(ctx, agentIDFromActor(ticket.Assignee)); loadErr == nil {
+			if agent, loadErr := s.Agents.LoadAgent(ctx, agentIDFromActor(entry.Runner)); loadErr == nil {
 				entry.Agent = &agent
 			}
 			if ticket.Schedule.WakeupID != "" {
 				if wakeup, loadErr := wakeups.LoadWakeup(ticket.Schedule.WakeupID); loadErr == nil {
 					entry.Wakeup = &wakeup
+					entry.Runner = wakeup.Actor
 				}
 			}
 		}
 		entry.State, entry.Overdue = scheduleEntryState(entry, s.now())
+		if entry.State == ScheduleStateTriggered && entry.RunnerKind == "human" && entry.Runner != "" && trigger.EventUID != "" {
+			if deliveries == nil {
+				deliveries = s.scheduleDeliveries()
+			}
+			if receipt, ok := deliveries[trigger.EventUID]; ok {
+				entry.State, entry.DeliveryError = receipt.State, receipt.Error
+			}
+		}
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -211,6 +254,10 @@ func (s *QueryService) scheduleEntries(ctx context.Context, query ScheduleQuery)
 // CompletionHistory derives completed tickets from immutable workflow events;
 // no second completion timestamp is stored.
 func (s *QueryService) CompletionHistory(ctx context.Context, query ScheduleQuery) ([]CompletionEntry, error) {
+	return s.completionHistory(ctx, query, nil)
+}
+
+func (s *QueryService) completionHistory(ctx context.Context, query ScheduleQuery, triggers map[string]contracts.Event) ([]CompletionEntry, error) {
 	if err := validateScheduleQuery(query); err != nil {
 		return nil, err
 	}
@@ -236,6 +283,10 @@ func (s *QueryService) CompletionHistory(ctx context.Context, query ScheduleQuer
 			return nil, streamErr
 		}
 		for _, event := range events {
+			// A due date and its actual trigger can fall in different weeks.
+			if triggers != nil && (event.Type == contracts.EventTicketScheduleTriggered || event.Type == contracts.EventTicketScheduleFailed) {
+				triggers[event.TicketID] = event
+			}
 			if !timeInScheduleRange(event.Timestamp, query) {
 				continue
 			}
@@ -266,6 +317,12 @@ func (s *QueryService) CompletionHistory(ctx context.Context, query ScheduleQuer
 // intentionally a one-shot operation so cron, launchd, or another owner-picked
 // scheduler can control cadence without Atlas running a second daemon.
 func (s *ActionService) TickSchedules(ctx context.Context, at time.Time, actor contracts.Actor, reason string) (ScheduleTickResult, error) {
+	return s.TickSchedulesForProject(ctx, at, actor, reason, "")
+}
+
+// TickSchedulesForProject processes due work only in the selected project.
+// An empty project explicitly selects all projects in this workspace.
+func (s *ActionService) TickSchedulesForProject(ctx context.Context, at time.Time, actor contracts.Actor, reason, project string) (ScheduleTickResult, error) {
 	if !actor.IsValid() {
 		return ScheduleTickResult{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid actor: %s", actor))
 	}
@@ -276,7 +333,7 @@ func (s *ActionService) TickSchedules(ctx context.Context, at time.Time, actor c
 		at = s.now()
 	}
 	at = at.UTC()
-	tickets, err := s.Tickets.ListTickets(ctx, contracts.TicketListOptions{IncludeArchived: false})
+	tickets, err := s.Tickets.ListTickets(ctx, contracts.TicketListOptions{Project: strings.TrimSpace(project), IncludeArchived: false})
 	if err != nil {
 		return ScheduleTickResult{}, err
 	}
@@ -294,47 +351,101 @@ func (s *ActionService) TickSchedules(ctx context.Context, at time.Time, actor c
 		return due[i].Schedule.At.Before(due[j].Schedule.At)
 	})
 	result := ScheduleTickResult{At: at, Entries: make([]ScheduleTickEntry, 0, len(due))}
+	var skippedErr error
 	for _, ticket := range due {
-		entry, triggerErr := s.triggerTicketSchedule(ctx, ticket.ID, at, actor, reason)
-		if triggerErr != nil {
-			if code := apperr.CodeOf(triggerErr); code == apperr.CodePermissionDenied || code == apperr.CodeConflict {
-				return ScheduleTickResult{}, triggerErr
+		entry, err := s.triggerTicketSchedule(ctx, ticket, at, actor, reason)
+		if err != nil {
+			if code := apperr.CodeOf(err); code != apperr.CodePermissionDenied && code != apperr.CodeConflict {
+				// Lock and storage errors are not failed launches. A later tick
+				// may retry any schedule whose trigger never committed.
+				return result, err
 			}
-			if strings.HasPrefix(string(ticket.Assignee), "agent:") {
-				failed, recordErr := s.failTicketSchedule(ctx, ticket.ID, actor, reason, triggerErr)
-				if recordErr != nil {
-					return ScheduleTickResult{}, recordErr
-				}
-				entry = failed
-			} else {
-				return ScheduleTickResult{}, triggerErr
-			}
+			skippedErr = err
+			entry = ScheduleTickEntry{TicketID: ticket.ID, Runner: ticket.Assignee, State: ScheduleStateSkipped, Error: err.Error()}
+			result.Skipped++
 		}
 		result.Entries = append(result.Entries, entry)
+	}
+	if skippedErr != nil && result.Skipped == len(result.Entries) {
+		return result, skippedErr
+	}
+	var deliveries map[string]ScheduleTickEntry
+	for i, entry := range result.Entries {
+		if entry.State != ScheduleStateTriggered {
+			continue
+		}
+		if deliveries == nil {
+			deliveries = (&QueryService{Root: s.Root}).scheduleDeliveries()
+		}
+		if receipt, ok := deliveries[entry.triggerUID]; ok {
+			result.Entries[i].State, result.Entries[i].Error = receipt.State, receipt.Error
+		}
 	}
 	return result, nil
 }
 
-func (s *ActionService) triggerTicketSchedule(ctx context.Context, ticketID string, at time.Time, actor contracts.Actor, reason string) (ScheduleTickEntry, error) {
+// Use actual sink receipts for human reminders. Missing receipts (including
+// disabled sinks and log rotation) cannot prove delivery. Never retry a
+// committed trigger solely because the receipt is unavailable.
+func (s *QueryService) scheduleDeliveries() map[string]ScheduleTickEntry {
+	receipts := map[string]ScheduleTickEntry{}
+	records, err := s.NotificationLog(0)
+	if err != nil {
+		return receipts
+	}
+	for _, record := range records {
+		if record.Event.Type != contracts.EventTicketScheduleTriggered || record.Event.EventUID == "" {
+			continue
+		}
+		uid := record.Event.EventUID
+		if record.Delivered {
+			receipts[uid] = ScheduleTickEntry{State: ScheduleStateNotified}
+		} else if receipts[uid].State != ScheduleStateNotified {
+			receipts[uid] = ScheduleTickEntry{State: ScheduleStateFailed, Error: "notification delivery failed, see tracker notify dead-letter"}
+		}
+	}
+	return receipts
+}
+
+func sameSchedule(a, b *contracts.TicketSchedule) bool {
+	return a != nil && b != nil && a.CreatedAt.Equal(b.CreatedAt) && a.At.Equal(b.At) && a.CreatedBy == b.CreatedBy
+}
+
+func (s *ActionService) triggerTicketSchedule(ctx context.Context, expected contracts.TicketSnapshot, at time.Time, actor contracts.Actor, reason string) (ScheduleTickEntry, error) {
 	return withWriteLock(ctx, s.LockManager, "trigger ticket schedule", func(ctx context.Context) (ScheduleTickEntry, error) {
-		ticket, err := s.Tickets.GetTicket(ctx, ticketID)
+		ticket, err := s.Tickets.GetTicket(ctx, expected.ID)
 		if err != nil {
 			return ScheduleTickEntry{}, err
 		}
-		if ticket.Schedule == nil || !ticket.Schedule.TriggeredAt.IsZero() || ticket.Schedule.At.After(at) {
+		if !sameSchedule(expected.Schedule, ticket.Schedule) || ticket.Assignee != expected.Assignee || !ticket.Schedule.TriggeredAt.IsZero() || ticket.Schedule.At.After(at) {
 			return ScheduleTickEntry{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s schedule is not due", ticket.ID))
 		}
 		if contracts.IsTerminalStatus(ticket.Status) {
 			return ScheduleTickEntry{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s is terminal", ticket.ID))
 		}
+		if !ticket.Assignee.IsValid() {
+			return ScheduleTickEntry{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s needs a schedule runner", ticket.ID))
+		}
 		if strings.HasPrefix(string(ticket.Assignee), "agent:") && actor != contracts.Actor("human:owner") {
 			return ScheduleTickEntry{}, apperr.New(apperr.CodePermissionDenied, "agent schedules can only be triggered by human:owner")
+		}
+		if id := agentIDFromActor(ticket.Assignee); id != "" {
+			agent, err := s.Agents.LoadAgent(ctx, id)
+			if errors.Is(err, os.ErrNotExist) {
+				return s.failTicketSchedule(ctx, ticket, actor, reason, fmt.Errorf("scheduled agent %s is missing", id))
+			}
+			if err != nil {
+				return ScheduleTickEntry{}, err
+			}
+			if !agent.Enabled {
+				return s.failTicketSchedule(ctx, ticket, actor, reason, fmt.Errorf("scheduled agent %s is disabled", id))
+			}
 		}
 		ticket.Schedule.TriggeredAt = s.now()
 		ticket.Schedule.Error = ""
 		ticket.UpdatedAt = s.now()
-		entry := ScheduleTickEntry{TicketID: ticket.ID, Runner: ticket.Assignee, State: ScheduleStateNotified}
-		payload := map[string]any{"ticket": ticket, "schedule": ticket.Schedule}
+		entry := ScheduleTickEntry{TicketID: ticket.ID, Runner: ticket.Assignee, State: ScheduleStateTriggered}
+		payload := map[string]any{"ticket": ticket, "schedule": ticket.Schedule, "runner": ticket.Assignee}
 		var wakeup AgentWakeup
 		var auto AgentAutoConfig
 		if strings.HasPrefix(string(ticket.Assignee), "agent:") {
@@ -352,6 +463,7 @@ func (s *ActionService) triggerTicketSchedule(ctx context.Context, ticketID stri
 		if err != nil {
 			return ScheduleTickEntry{}, err
 		}
+		entry.triggerUID = event.EventUID
 		if err := s.commitMutation(ctx, "trigger ticket schedule", "ticket_snapshot", event, func(ctx context.Context) error {
 			if wakeup.WakeupID != "" {
 				if err := (AgentWakeupStore{Root: s.Root}).SaveWakeup(wakeup); err != nil {
@@ -363,10 +475,12 @@ func (s *ActionService) triggerTicketSchedule(ctx context.Context, ticketID stri
 			return ScheduleTickEntry{}, err
 		}
 		if wakeup.WakeupID != "" && auto.Mode == AgentAutoModeCommand {
-			wakeup = launchAgentWakeupCommand(ctx, wakeup, auto)
-			_ = (AgentWakeupStore{Root: s.Root}).SaveWakeup(wakeup)
+			wakeup = launchAgentWakeupCommand(ctx, s.Root, wakeup, auto)
+			if err := (AgentWakeupStore{Root: s.Root}).SaveWakeup(wakeup); err != nil {
+				return ScheduleTickEntry{}, apperr.Wrap(apperr.CodeRepairNeeded, err, "record scheduled wakeup outcome for %s", ticket.ID)
+			}
 			if wakeup.State == AgentWakeupFailed {
-				return ScheduleTickEntry{}, fmt.Errorf("launch scheduled agent: %s", wakeup.Error)
+				return s.failTicketSchedule(ctx, ticket, actor, reason, fmt.Errorf("launch scheduled agent: %s", wakeup.Error))
 			}
 			entry.State = ScheduleStateAgentLaunched
 		}
@@ -374,26 +488,26 @@ func (s *ActionService) triggerTicketSchedule(ctx context.Context, ticketID stri
 	})
 }
 
-func (s *ActionService) failTicketSchedule(ctx context.Context, ticketID string, actor contracts.Actor, reason string, cause error) (ScheduleTickEntry, error) {
-	return withWriteLock(ctx, s.LockManager, "record schedule failure", func(ctx context.Context) (ScheduleTickEntry, error) {
-		ticket, err := s.Tickets.GetTicket(ctx, ticketID)
-		if err != nil {
-			return ScheduleTickEntry{}, err
-		}
-		if ticket.Schedule == nil {
-			return ScheduleTickEntry{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s has no schedule", ticket.ID))
-		}
-		if ticket.Schedule.TriggeredAt.IsZero() {
-			ticket.Schedule.TriggeredAt = s.now()
-		}
-		ticket.Schedule.Error = cause.Error()
-		ticket.UpdatedAt = s.now()
-		payload := map[string]any{"ticket": ticket, "schedule": ticket.Schedule, "error": cause.Error()}
-		if err := s.commitTicketSnapshotEvent(ctx, "record schedule failure", ticket, actor, reason, contracts.EventTicketScheduleFailed, payload); err != nil {
-			return ScheduleTickEntry{}, err
-		}
-		return ScheduleTickEntry{TicketID: ticket.ID, Runner: ticket.Assignee, State: ScheduleStateFailed, WakeupID: ticket.Schedule.WakeupID, Error: ticket.Schedule.Error}, nil
-	})
+// Called under the trigger's write lock. Never attach a stale outcome to a
+// replacement schedule, including one changed by a nested action.
+func (s *ActionService) failTicketSchedule(ctx context.Context, expected contracts.TicketSnapshot, actor contracts.Actor, reason string, cause error) (ScheduleTickEntry, error) {
+	ticket, err := s.Tickets.GetTicket(ctx, expected.ID)
+	if err != nil {
+		return ScheduleTickEntry{}, err
+	}
+	if !sameSchedule(expected.Schedule, ticket.Schedule) || !ticket.Schedule.TriggeredAt.Equal(expected.Schedule.TriggeredAt) {
+		return ScheduleTickEntry{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s schedule changed", ticket.ID))
+	}
+	if ticket.Schedule.TriggeredAt.IsZero() {
+		ticket.Schedule.TriggeredAt = s.now()
+	}
+	ticket.Schedule.Error = cause.Error()
+	ticket.UpdatedAt = s.now()
+	payload := map[string]any{"ticket": ticket, "schedule": ticket.Schedule, "runner": expected.Assignee, "error": cause.Error()}
+	if err := s.commitTicketSnapshotEvent(ctx, "record schedule failure", ticket, actor, reason, contracts.EventTicketScheduleFailed, payload); err != nil {
+		return ScheduleTickEntry{}, err
+	}
+	return ScheduleTickEntry{TicketID: ticket.ID, Runner: ticket.Assignee, State: ScheduleStateFailed, WakeupID: ticket.Schedule.WakeupID, Error: ticket.Schedule.Error}, nil
 }
 
 func scheduledAgentWakeup(ticket contracts.TicketSnapshot, auto AgentAutoConfig, at time.Time) AgentWakeup {
@@ -438,8 +552,8 @@ func scheduleEntryState(entry ScheduleEntry, now time.Time) (ScheduleState, bool
 		return ScheduleStateFailed, false
 	}
 	if !schedule.TriggeredAt.IsZero() {
-		if entry.RunnerKind == "human" {
-			return ScheduleStateNotified, false
+		if entry.RunnerKind == "human" || entry.Wakeup == nil {
+			return ScheduleStateTriggered, false
 		}
 		if entry.Wakeup != nil {
 			switch entry.Wakeup.State {

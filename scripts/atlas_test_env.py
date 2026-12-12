@@ -21,7 +21,9 @@ def isolated_atlas_environment():
         }), encoding="utf-8")
         settings.chmod(0o600)
         values = {"HOME": str(home), "XDG_STATE_HOME": str(home / "state"),
-                  "XDG_CONFIG_HOME": str(home / "config")}
+                  "XDG_CONFIG_HOME": str(home / "config"),
+                  "CODEX_HOME": str(home / ".codex"),
+                  "CLAUDE_CONFIG_DIR": str(home / ".claude")}
         previous = {key: os.environ.get(key) for key in values}
         os.environ.update(values)
         try:
@@ -32,3 +34,11 @@ def isolated_atlas_environment():
                     os.environ.pop(key, None)
                 else:
                     os.environ[key] = value
+
+
+if __name__ == "__main__":
+    import subprocess
+    import sys
+
+    with isolated_atlas_environment():
+        sys.exit(subprocess.run(sys.argv[1:]).returncode)

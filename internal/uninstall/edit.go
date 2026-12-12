@@ -1,24 +1,13 @@
 package uninstall
 
 import (
-	"encoding/json"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/integrations/adapter/host"
-	toml "github.com/pelletier/go-toml/v2"
 )
-
-type jsonMCPFile struct {
-	MCPServers map[string]jsonMCPEntry `json:"mcpServers"`
-}
-
-type jsonMCPEntry struct {
-	Command string   `json:"command"`
-	Args    []string `json:"args"`
-	Type    string   `json:"type"`
-}
 
 func stripMarkedBlock(body, begin, end string) (string, bool, error) {
 	if !allowedMarkerPair(begin, end) {
@@ -37,19 +26,39 @@ func stripMarkedBlock(body, begin, end string) (string, bool, error) {
 }
 
 func atlasJSONEntry(raw []byte, key, binary string, args []string) (bool, error) {
-	var doc jsonMCPFile
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return false, apperr.New(apperr.CodeConflict, "client JSON is not a mcpServers document")
+	return atlasClientEntry(raw, key, binary, args, false)
+}
+
+func atlasTOMLEntry(raw []byte, key, binary string, args []string) (bool, error) {
+	return atlasClientEntry(raw, key, binary, args, true)
+}
+
+func atlasClientEntry(raw []byte, key, binary string, args []string, toml bool) (bool, error) {
+	inspect := host.InspectJSONServer
+	if toml {
+		inspect = host.InspectTOMLServer
 	}
-	entry, ok := doc.MCPServers[key]
-	if !ok {
+	entry, parsed, present, usable := inspect(raw, key)
+	if !parsed {
+		return false, apperr.New(apperr.CodeConflict, "malformed client configuration")
+	}
+	if !present {
 		return false, nil
 	}
-	if entry.Command != binary {
-		return false, apperr.New(apperr.CodeConflict, "mcpServers entry command does not match the install receipt")
+	if !usable || !host.ManagedServerFields(entry, toml) || entry.Command != binary || !slices.Equal(entry.Args, args) {
+		return false, apperr.New(apperr.CodeConflict, "MCP entry does not match the recorded Atlas registration")
 	}
-	if !stringSliceEqual(entry.Args, args) {
-		return false, apperr.New(apperr.CodeConflict, "mcpServers entry args do not match the recorded Atlas registration")
+	// Discovery may see a global entry without a manifest. Only known
+	// invocations (including the legacy short form) are ours to remove.
+	if key == canonicalGlobalKey && !slices.Equal(args, []string{"mcp", "serve", "--global"}) &&
+		!slices.Equal(args, []string{"mcp", "serve", "--global", "--tool-profile", "workflow"}) &&
+		!slices.Equal(args, []string{"mcp", "serve", "--global", "--tool-profile", "workflow", "--tool-name-style", "portable"}) {
+		return false, apperr.New(apperr.CodeConflict, "custom global MCP invocation")
+	}
+	if toml {
+		if _, err := host.RemoveTOMLServer(raw, key); err != nil {
+			return false, err
+		}
 	}
 	return true, nil
 }
@@ -75,29 +84,6 @@ func removeJSONEntry(path, key, binary string, args []string) (bool, error) {
 	}
 	if err := writeReplacingRegularFile(path, append(trimNL(next), '\n')); err != nil {
 		return false, err
-	}
-	return true, nil
-}
-
-func atlasTOMLEntry(raw []byte, key, binary string, args []string) (bool, error) {
-	var doc map[string]any
-	if err := toml.Unmarshal(raw, &doc); err != nil {
-		return false, apperr.New(apperr.CodeConflict, "client TOML is malformed")
-	}
-	servers, _ := doc["mcp_servers"].(map[string]any)
-	if servers == nil {
-		return false, nil
-	}
-	entry, _ := servers[key].(map[string]any)
-	if entry == nil {
-		return false, nil
-	}
-	command, _ := entry["command"].(string)
-	if command != binary {
-		return false, apperr.New(apperr.CodeConflict, "mcp_servers entry command does not match the install receipt")
-	}
-	if !stringSliceEqual(tomlStringSlice(entry["args"]), args) {
-		return false, apperr.New(apperr.CodeConflict, "mcp_servers entry args do not match the recorded Atlas registration")
 	}
 	return true, nil
 }
@@ -186,18 +172,6 @@ func tomlStringSlice(v any) []string {
 	default:
 		return nil
 	}
-}
-
-func stringSliceEqual(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func trimNL(raw []byte) []byte {

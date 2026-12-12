@@ -45,6 +45,35 @@ func TestApplyLinkRejectsSelfLink(t *testing.T) {
 	}
 }
 
+func TestApplyLinkRejectsBlockingCyclesAndAllowsSharedPrerequisites(t *testing.T) {
+	tickets := baseTickets()
+	tickets["OPS-1"] = contracts.TicketSnapshot{ID: "OPS-1", Project: "OPS"}
+	for _, pair := range [][2]string{{"APP-1", "APP-2"}, {"APP-2", "APP-3"}, {"APP-1", "OPS-1"}, {"OPS-1", "APP-3"}} {
+		if err := ApplyLink(tickets, pair[0], pair[1], LinkBlocks); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ApplyLink(tickets, "APP-2", "APP-1", LinkBlocks); err == nil {
+		t.Fatal("accepted mutual blockers")
+	}
+	if err := ApplyLink(tickets, "APP-1", "APP-3", LinkBlockedBy); err == nil {
+		t.Fatal("accepted a three-ticket cycle")
+	}
+	all := []contracts.TicketSnapshot{tickets["APP-1"], tickets["APP-2"], tickets["APP-3"], tickets["OPS-1"]}
+	if err := ValidateRelationships(all); err != nil {
+		t.Fatalf("valid graph changed after rejected link: %v", err)
+	}
+	all[0].BlockedBy = []string{"APP-3"}
+	if err := ValidateRelationships(all); err == nil {
+		t.Fatal("existing cycle not detected")
+	}
+	all[0].BlockedBy = nil
+	all[0].Parent = "APP-99"
+	if err := ValidateRelationships(all); err == nil {
+		t.Fatal("existing missing parent not detected")
+	}
+}
+
 func TestRemoveLinkClearsSymmetry(t *testing.T) {
 	tickets := baseTickets()
 	if err := ApplyLink(tickets, "APP-1", "APP-2", LinkBlocks); err != nil {

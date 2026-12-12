@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
 
 	"github.com/myrrazor/atlas-tasker/internal/app"
@@ -20,7 +22,7 @@ func extraWorkspaceSpecs() []ToolSpec {
 
 	specs := []ToolSpec{
 		attention,
-		readTool("atlas.activity", "Read recent workspace activity.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), map[string]any{"project": stringProp("Optional project key.")})), "QueryService.RecentEvents", activityTool),
+		readTool("atlas.activity", "Read recent workspace activity.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), map[string]any{"project": stringProp("Optional project key.")})), "QueryService.TicketActivity", activityTool),
 		readTool("atlas.project.list", "List projects in the bound workspace.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), nil)), "ProjectStore.ListProjects", projectListTool),
 		writeTool("atlas.project.update", ClassWorkflow, workflowProfiles, false, "Update a project name.", objectSchema([]string{"key", "name", "actor", "reason"}, mergeProps(actorReasonProps(), map[string]any{"key": stringProp("Project key."), "name": stringProp("Project name.")})), "ActionService.UpdateProject", "key", projectUpdateTool),
 		readTool("atlas.views.list", "List saved views.", readProfiles, objectSchema(nil, mergeProps(commonReadProps(), nil)), "QueryService.ListSavedViews", viewsListTool),
@@ -52,28 +54,37 @@ func extraWorkspaceSpecs() []ToolSpec {
 }
 
 func attentionTool(tc ToolContext, args map[string]any) (any, error) {
-	limit := intArg(args, "limit", tc.Server.Options.MaxItems)
-	if machine, err := requireMachine(tc); err == nil {
-		report, err := machine.Attention(tc.Context, app.AttentionOptions{Limit: limit})
+	want := stringArg(args, "workspace_id")
+	id := ""
+	if tc.Server.Workspace != nil {
+		id = tc.Server.Workspace.ID
+		if id == "" {
+			id, _ = loadWorkspaceIdentity(tc)
+		}
+		if want != "" && want != id {
+			return nil, apperr.New(apperr.CodeInvalidInput, "workspace_id does not match the bound workspace")
+		}
+	}
+	maxItems := tc.Server.Options.MaxItems
+	if machine, err := requireMachine(tc); err == nil && (id != "" || tc.Server.Workspace == nil) {
+		offset, end, err := machinePageWindow(args, maxItems)
 		if err != nil {
 			return nil, err
 		}
-		want := stringArg(args, "workspace_id")
-		if want != "" {
-			filtered := report.Items[:0]
-			for _, item := range report.Items {
-				if item.WorkspaceID == want {
-					filtered = append(filtered, item)
-				}
-			}
-			report.Items = filtered
+		report, err := machine.Attention(tc.Context, app.AttentionOptions{WorkspaceID: id, IncludeHidden: id != "", Limit: end})
+		if err != nil {
+			return nil, err
 		}
-		return publicAttention(report, tc.Server.Options.IncludeLocalOnlyPaths), nil
+		report.Items = report.Items[min(offset, len(report.Items)):]
+		result := publicAttention(report, tc.Server.Options.IncludeLocalOnlyPaths)
+		if report.HasMore {
+			result["next_cursor"] = strconv.Itoa(end)
+		}
+		return result, nil
 	}
 	if tc.Server.Workspace == nil {
 		return nil, apperr.New(apperr.CodeInvalidInput, "workspace_id is required")
 	}
-	id, _ := loadWorkspaceIdentity(tc)
 	items := []map[string]any{}
 	inbox, err := tc.Server.Workspace.Queries.Inbox(tc.Context, "")
 	if err != nil {
@@ -90,22 +101,49 @@ func attentionTool(tc ToolContext, args map[string]any) (any, error) {
 	if backup, err := tc.Server.Workspace.Queries.AutoBackupStatus(tc.Context); err == nil && strings.TrimSpace(backup.HealthWarning) != "" {
 		items = append(items, map[string]any{"kind": "backup", "workspace_id": id, "summary": backup.HealthWarning})
 	}
-	if limit > 0 && len(items) > limit {
-		items = items[:limit]
-	}
-	return map[string]any{"kind": "attention", "items": items, "total": len(items)}, nil
+	page := paginateSlice(items, args, maxItems, maxItems)
+	return map[string]any{"kind": "attention", "items": page.Items, "total": page.Total, "next_cursor": page.NextCursor, "has_more": page.Truncated}, nil
 }
 
-func appSearchOptions(args map[string]any, maxItems int) app.SearchOptions {
-	return app.SearchOptions{Query: stringArg(args, "query"), Limit: intArg(args, "limit", maxItems)}
+// Machine reports limit their results before returning them. Ask for the prefix
+// through the end of the requested page, then drop any previously returned rows.
+func machinePageWindow(args map[string]any, maxItems int) (int, int, error) {
+	limit := min(intArg(args, "limit", maxItems), maxItems)
+	offset := parseCursor(stringArg(args, "cursor"))
+	if limit <= 0 || offset < 0 || offset > math.MaxInt-limit {
+		return 0, 0, apperr.New(apperr.CodeInvalidInput, "invalid cursor or page limit")
+	}
+	return offset, offset + limit, nil
+}
+
+func machineSearch(tc ToolContext, args map[string]any) (any, error) {
+	machine, err := requireMachine(tc)
+	if err != nil {
+		return nil, err
+	}
+	offset, end, err := machinePageWindow(args, tc.Server.Options.MaxItems)
+	if err != nil {
+		return nil, err
+	}
+	report, err := machine.Search(tc.Context, app.SearchOptions{Query: stringArg(args, "query"), Limit: end})
+	if err != nil {
+		return nil, err
+	}
+	report.Hits = report.Hits[min(offset, len(report.Hits)):]
+	if report.HasMore {
+		return struct {
+			app.SearchReport
+			NextCursor string `json:"next_cursor"`
+		}{report, strconv.Itoa(end)}, nil
+	}
+	return report, nil
 }
 
 func activityTool(tc ToolContext, args map[string]any) (any, error) {
 	if tc.Server.Workspace == nil {
 		return nil, apperr.New(apperr.CodeInvalidInput, "workspace_id is required")
 	}
-	limit := intArg(args, "limit", tc.Server.Options.MaxItems)
-	events, err := tc.Server.Workspace.Queries.RecentEvents(tc.Context, limit)
+	events, err := tc.Server.Workspace.Queries.TicketActivity(tc.Context, stringArg(args, "project"))
 	if err != nil {
 		return nil, err
 	}
@@ -182,6 +220,9 @@ func ticketBulkTool(tc ToolContext, args map[string]any) (any, error) {
 		DryRun:       boolArg(args, "dry_run"),
 		Confirm:      boolArg(args, "confirm"),
 		OverrideDeps: boolArg(args, "override_deps"),
+	}
+	if !bulkReceiptFits(op.TicketIDs, tc.Server.Options) {
+		return nil, apperr.New(apperr.CodeInvalidInput, "bulk receipt would exceed the response limit. Submit fewer ticket IDs per call")
 	}
 	return tc.Server.Workspace.Actions.RunBulk(tc.Context, op)
 }

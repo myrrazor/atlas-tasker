@@ -84,6 +84,9 @@
 
       {{if .Flash}}<div class="flash" role="status">{{.Flash}}</div>{{end}}
       {{if and .Error (ne .Page "unavailable")}}<div class="flash error" role="alert">{{.Error}}</div>{{end}}
+      {{if or .Unavailable .Failed}}
+      <div class="flash" role="status">Partial results.{{if .Unavailable}} Unavailable workspaces ({{.Unavailable}}).{{end}}{{if .Failed}} Workspace queries failed ({{.Failed}}).{{end}}</div>
+      {{end}}
 
       <div id="main">
         {{if eq .Page "home"}}{{template "homeContent" .}}{{end}}
@@ -148,7 +151,7 @@
               <td><span class="mode-chip {{if not .Available}}readonly{{end}}">{{.HealthLabel}}</span></td>
               <td class="blocker-cell {{if or .Attention .Blocked}}has-blockers{{end}}">
                 {{if .Available}}
-                  <a href="/w/{{.Record.WorkspaceID}}"><strong>{{.Attention}}</strong> queued{{if .Blocked}} · {{.Blocked}} blocked{{end}}</a>
+                  <a href="/w/{{.Record.WorkspaceID}}">{{if .AttentionKnown}}<strong>{{.Attention}}</strong> queued{{else}}Queue unavailable{{end}}{{if .Blocked}} · {{.Blocked}} blocked{{end}}</a>
                 {{else}}
                   <a href="/w/{{.Record.WorkspaceID}}">Repair</a>
                 {{end}}
@@ -168,6 +171,7 @@
       <p class="section-kicker">Now</p>
       <h2 id="home-attention-title">Needs attention</h2>
     </div>
+    {{if .HasMore}}<p>Showing the first {{len .Attention}} items. <a href="/attention">See more</a></p>{{end}}
     <ol class="recent-list">
       {{range .Attention}}
         <li>
@@ -175,7 +179,7 @@
           <time>{{if .Reason}}{{.Reason}}{{else}}{{.Category}}{{end}}</time>
         </li>
       {{else}}
-        <li class="recent-empty">Quiet. Blocked, due, and review work from registered workspaces lands here.</li>
+        {{if not (or .Error .Failed .Unavailable)}}<li class="recent-empty">Quiet. Blocked, due, and review work from registered workspaces lands here.</li>{{end}}
       {{end}}
     </ol>
   </aside>
@@ -187,6 +191,7 @@
   <section class="welcome-main">
     <p class="section-kicker">Queue</p>
     <h1>Attention</h1>
+    {{if .HasMore}}<p role="status">Showing the first {{len .Attention}} items. Open a workspace to check its full queue.</p>{{end}}
     <ol class="recent-list attention-list">
       {{range .Attention}}
         <li>
@@ -197,7 +202,7 @@
           <time>{{if .Reason}}{{.Reason}}{{else}}{{.Category}}{{end}}</time>
         </li>
       {{else}}
-        <li class="recent-empty">Nothing queued.</li>
+        {{if not (or .Error .Failed .Unavailable)}}<li class="recent-empty">Nothing queued.</li>{{end}}
       {{end}}
     </ol>
   </section>
@@ -213,6 +218,7 @@
       <input type="search" name="q" value="{{.Query}}" placeholder="ticket text, APP-12, status=ready" aria-label="Search tickets">
       <button type="submit">Search</button>
     </form>
+    {{if .HasMore}}<p role="status">Showing the first {{len .Hits}} matches. Narrow your search to see other results.</p>{{end}}
     <ol class="recent-list">
       {{range .Hits}}
         <li>
@@ -220,7 +226,7 @@
           <time>{{.Status}}</time>
         </li>
       {{else}}
-        {{if .Query}}<li class="recent-empty">No matches.</li>{{else}}<li class="recent-empty">Search titles, IDs, and saved-view syntax such as <code>status=ready</code>.</li>{{end}}
+        {{if .Query}}{{if not (or .Error .Failed .Unavailable)}}<li class="recent-empty">No matches.</li>{{end}}{{else}}<li class="recent-empty">Search titles, IDs, and saved-view syntax such as <code>status=ready</code>.</li>{{end}}
       {{end}}
     </ol>
   </section>
@@ -457,6 +463,7 @@
     <a class="close-button" href="/" data-dialog-close aria-label="Close">×</a>
   </div>
   <p class="form-help">Create a new folder in Atlas boards, or choose an existing project directory below. To connect your coding agents afterward, run <code>tracker init</code> in that directory and restart the client.</p>
+  {{if .ShowInit}}<p class="form-help">Creating a board here adds it to Home, even when automatic registration is off.</p>{{end}}
   {{if .PendingGrant}}
   <div class="grant-confirm" role="region" aria-labelledby="grant-confirm-title">
     <h3 id="grant-confirm-title">Confirm this directory</h3>

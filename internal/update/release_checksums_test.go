@@ -13,6 +13,40 @@ import (
 	"testing"
 )
 
+func TestReleaseRehearsalIsolatesMachineState(t *testing.T) {
+	// Stop at the first build. The installer and init must inherit only the
+	// disposable home, with the interactive setup offer disabled.
+	outer := t.TempDir()
+	t.Setenv("TMPDIR", t.TempDir())
+	t.Setenv("HOME", outer)
+	t.Setenv("OUTER_HOME", outer)
+	t.Setenv("PATH", outer+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("VERSION", "v1.2.3")
+	t.Setenv("SKIP_INTEGRATIONS", "0")
+	for _, name := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "GOCACHE", "GOMODCACHE"} {
+		t.Setenv(name, filepath.Join(outer, name))
+	}
+	probe := `#!/bin/sh
+set -eu
+[ "$1" = build ] || exit 1
+[ "$SKIP_INTEGRATIONS" = 1 ] && [ "$HOME" != "$OUTER_HOME" ] || exit 1
+for dir in "$CODEX_HOME" "$CLAUDE_CONFIG_DIR" "$XDG_STATE_HOME" "$XDG_CONFIG_HOME"; do
+  case "$dir" in "$HOME"/*) ;; *) exit 1 ;; esac
+done
+test -f "$XDG_STATE_HOME/atlas-tasker/settings.json"
+echo "isolated build"
+exit 17
+`
+	if err := os.WriteFile(filepath.Join(outer, "go"), []byte(probe), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("sh", filepath.Join("..", "..", "scripts", "release-rehearsal.sh"))
+	out, err := cmd.CombinedOutput()
+	if err == nil || cmd.ProcessState.ExitCode() != 17 || !strings.Contains(string(out), "isolated build") {
+		t.Fatalf("rehearsal probe: %v\n%s", err, out)
+	}
+}
+
 func TestWriteReleaseChecksumsBareNames(t *testing.T) {
 	parent := t.TempDir()
 	dist := filepath.Join(parent, "dist")

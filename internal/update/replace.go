@@ -99,16 +99,11 @@ func replaceExecutable(srcBinary, destPath string) error {
 		return apperr.Wrap(apperr.CodeInternal, err, "close staged binary")
 	}
 
-	backup := destPath + ".bak"
-	_ = os.Remove(backup)
-	if err := os.Rename(destPath, backup); err != nil {
-		return apperr.Wrap(apperr.CodePermissionDenied, err, "backup current executable")
-	}
+	// Linux and macOS atomically replace a file with a same-directory
+	// rename. A failed rename leaves the original executable in place.
 	if err := os.Rename(tmpName, destPath); err != nil {
-		_ = os.Rename(backup, destPath)
 		return apperr.Wrap(apperr.CodePermissionDenied, err, "replace executable")
 	}
 	cleanup = false
-	_ = os.Remove(backup)
 	return nil
 }

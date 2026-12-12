@@ -107,7 +107,7 @@ $ tracker agent available builder-1 --json
 
 Nothing available? `tracker agent pending builder-1 --json` says why, with stable reason codes:
 `dependency_blocked`, `waiting_for_review`, `waiting_for_owner`, `not_ready_status`,
-`claimed_by_other`, `policy_blocked`, `agent_disabled`, `agent_at_capacity`,
+`claimed_by_other`, `assigned_to_other`, `policy_blocked`, `agent_disabled`, `agent_at_capacity`,
 `missing_capability`, `active_run_exists`, `open_gate`. Only a
 dependency reaching `done` clears `dependency_blocked` — `canceled` does not.
 
@@ -121,8 +121,12 @@ command; a dependent assigned to a human surfaces only in that human's `queue`/`
 `unblocked_for_me`. Your own ticket can show as `promote` too, when the automatic move failed
 (the wake-up's `metadata.promoted` is `"false"`) or the blocker was already `done` when the
 ticket was linked or assigned. `not_ready_status` usually means backlog that never had
-blockers, or someone else's `in_progress` work; a backlog ticket whose blockers are all `done`
-is never pending.
+blockers. An assignment to someone else, a lease or other policy check can still prevent promotion.
+
+Moving to `in_review` requests review and releases the worker's lease.
+Reviewers receive local `source=review` wakeups. These never launch commands.
+To return pending work, the reviewer or `human:owner` runs
+`tracker ticket reject <ID> --actor <ACTOR> --reason "changes requested"`.
 
 ### Reading state
 
@@ -282,9 +286,10 @@ Use exact tool and argument names from `tracker mcp schema --json`. Schemas reje
 there are no silent aliases. `atlas.ticket.edit` preserves omitted fields, accepts explicit empty
 values to clear supported description/acceptance/labels/assignee/reviewer fields, and cannot change
 status or policy. Description input passes unchanged from the adapter to the existing Markdown
-storage path, whose normal boundary-whitespace formatting still applies. Ticket creation still needs
-an explicit type over MCP; `atlas.ticket.create` stores a template name without applying its
-defaults. Template-provided type is supported by CLI `tracker ticket create` only.
+storage path, whose normal boundary-whitespace formatting still applies. Use `template` in
+`atlas.ticket.create` to fill missing fields, including type, reviewer and policy. Provide `type`
+unless the template supplies it. Check `warnings` for `template_not_found`, which means Atlas
+stored only the name and applied no template defaults.
 
 `tracker mcp tools --json --tool-profile read` lists what a profile actually exposes.
 Full detail: [docs/mcp.md](docs/mcp.md).

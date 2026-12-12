@@ -76,6 +76,14 @@ func normalizeDetectOptions(opts DetectOptions) DetectOptions {
 	return opts
 }
 
+// CodexConfigDir returns the active user profile for discovery and registration.
+func CodexConfigDir(home string, getenv func(string) string) string {
+	if dir := strings.TrimSpace(getenv("CODEX_HOME")); dir != "" {
+		return filepath.Clean(dir)
+	}
+	return filepath.Join(home, ".codex")
+}
+
 func detectOne(opts DetectOptions, target Target) Detection {
 	detection := Detection{Target: target}
 	switch target {
@@ -89,10 +97,12 @@ func detectOne(opts DetectOptions, target Target) Detection {
 		detection.Reasons = appendFileReason(detection.Reasons, opts, filepath.Join(opts.Workspace, "CLAUDE.md"), "CLAUDE.md")
 	case TargetCodex:
 		detection.Reasons = appendBinReason(detection.Reasons, opts, "codex")
-		detection.Reasons = appendDirReason(detection.Reasons, opts, filepath.Join(opts.Home, ".codex"), "~/.codex")
-		if env := strings.TrimSpace(opts.Getenv("CODEX_HOME")); env != "" {
-			detection.Reasons = appendDirReason(detection.Reasons, opts, env, "$CODEX_HOME")
+		dir := CodexConfigDir(opts.Home, opts.Getenv)
+		label := "~/.codex"
+		if dir != filepath.Join(opts.Home, ".codex") {
+			label = "$CODEX_HOME"
 		}
+		detection.Reasons = appendDirReason(detection.Reasons, opts, dir, label)
 		detection.Reasons = appendDirReason(detection.Reasons, opts, filepath.Join(opts.Workspace, ".codex"), ".codex/")
 	case TargetCursor:
 		for _, name := range ClientExecutableNames(TargetCursor) {

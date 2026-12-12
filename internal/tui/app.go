@@ -11,6 +11,7 @@ import (
 
 	"github.com/charmbracelet/bubbles/help"
 	"github.com/charmbracelet/bubbles/key"
+	"github.com/charmbracelet/bubbles/textarea"
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -113,6 +114,16 @@ type formField struct {
 	Required    bool
 	Placeholder string
 	Input       textinput.Model
+	Area        *textarea.Model
+	Original    string // Stored value for conflict checks.
+	Initial     string // Display value after terminal sanitization.
+}
+
+func (f formField) value() string {
+	if f.Area != nil {
+		return f.Area.Value()
+	}
+	return f.Input.Value()
 }
 
 type dialogState struct {
@@ -136,6 +147,7 @@ type model struct {
 	queries            *service.QueryService
 	projection         *sqlitestore.Store
 	actor              contracts.Actor
+	explicitActor      contracts.Actor
 	actorErr           string
 	keys               keyMap
 	splash             splashState
@@ -170,6 +182,7 @@ type model struct {
 	collaboratorFilter string
 	selectedID         string
 	selectedView       string
+	activeView         contracts.SavedView
 	cursor             int
 	status             string
 	showHelp           bool
@@ -220,6 +233,7 @@ type loadedMsg struct {
 	searchHits        []contracts.TicketSnapshot
 	selectedID        string
 	selectedView      string
+	activeView        contracts.SavedView
 	actor             contracts.Actor
 	actorErr          string
 	status            string
@@ -335,17 +349,18 @@ func newModel(root string, explicitActor contracts.Actor) (model, error) {
 	helpModel.Styles.FullSeparator = lipgloss.NewStyle().Foreground(theme.Subtle)
 	helpModel.Styles.Ellipsis = lipgloss.NewStyle().Foreground(theme.Subtle)
 	return model{
-		root:       root,
-		actions:    actions,
-		queries:    queries,
-		projection: projection,
-		actor:      explicitActor,
-		keys:       km,
-		help:       helpModel,
-		search:     searchInput,
-		status:     "loading…",
-		boardStyle: render.BoardStyleTable,
-		reloads:    &reloadState{},
+		root:          root,
+		actions:       actions,
+		queries:       queries,
+		projection:    projection,
+		actor:         explicitActor,
+		explicitActor: explicitActor,
+		keys:          km,
+		help:          helpModel,
+		search:        searchInput,
+		status:        "loading…",
+		boardStyle:    render.BoardStyleTable,
+		reloads:       &reloadState{},
 	}, nil
 }
 
@@ -420,6 +435,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.board.Board.Columns != nil {
 			m.board = msg.board
+			m.activeView = msg.activeView
 		}
 		if msg.queue.Categories != nil {
 			m.queue = msg.queue
@@ -487,15 +503,20 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.searchHits != nil {
 			m.searchHits = msg.searchHits
 		}
-		if msg.selectedID != "" {
-			m.selectedID = msg.selectedID
-			m.syncCursor()
-		}
 		if msg.selectedView != "" {
 			m.selectedView = msg.selectedView
 		}
 		if msg.switchScreen != nil {
 			m.screen = *msg.switchScreen
+			m.search.Reset()
+			m.search.Blur()
+			m.cursor = 0
+		}
+		if msg.selectedID != "" || msg.switchScreen != nil {
+			m.selectedID = msg.selectedID
+		}
+		if msg.board.Board.Columns != nil || msg.selectedID != "" || msg.switchScreen != nil {
+			m.syncCursor()
 		}
 		if msg.actor != "" {
 			m.actor = msg.actor
@@ -534,13 +555,14 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		result := msg.result
 		m.lastBulk = &result
-		op := msg.op
-		m.pendingBulk = &op
 		if msg.applied {
 			m.pendingBulk = nil
-			m.status = fmt.Sprintf("bulk %s applied", result.Preview.Kind)
+			m.status = fmt.Sprintf("bulk %s applied to %d, failed %d", result.Preview.Kind, result.Summary.Succeeded, result.Summary.Failed)
 			return m, m.reload(m.selectedID, strings.TrimSpace(m.search.Value()), m.status)
 		}
+		op := msg.op
+		op.TicketIDs = result.Preview.TicketIDs
+		m.pendingBulk = &op
 		m.screen = screenOps
 		m.status = fmt.Sprintf("bulk %s previewed", result.Preview.Kind)
 		return m, nil
@@ -573,37 +595,72 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, nil
 			}
 		}
+		if m.screen == screenSearch && m.search.Focused() {
+			switch msg.Type {
+			case tea.KeyEnter:
+				m.search.Blur()
+				m.searchHits = nil
+				m.syncCursor()
+				return m, m.searchCmd()
+			case tea.KeyEsc:
+				m.search.Blur()
+				return m, nil
+			case tea.KeyCtrlC:
+				return m, tea.Quit
+			case tea.KeyTab, tea.KeyShiftTab, tea.KeyLeft, tea.KeyRight:
+				m.search.Blur()
+			default:
+				// A keystroke is search text even if the input emits no command.
+				var cmd tea.Cmd
+				m.search, cmd = m.search.Update(msg)
+				return m, cmd
+			}
+		}
+		if key.Matches(msg, m.keys.Cancel) && m.showingSavedView() {
+			m.activeView = contracts.SavedView{}
+			if m.screen == screenSearch {
+				m.search.Reset()
+				m.searchHits = nil
+				m.search.Focus()
+			}
+			m.syncCursor()
+			return m, m.refresh()
+		}
 		if key.Matches(msg, m.keys.Help) {
 			m.showHelp = true
 			m.help.ShowAll = true
 			m.status = "help open"
 			return m, nil
 		}
-		if m.screen == screenSearch {
-			var cmd tea.Cmd
-			m.search, cmd = m.search.Update(msg)
-			if msg.String() != "enter" && cmd != nil {
-				return m, cmd
-			}
-		}
 		switch {
 		case key.Matches(msg, m.keys.Quit):
 			return m, tea.Quit
-		case key.Matches(msg, m.keys.Left):
-			m.screen = (m.screen + screen(len(screenNames)) - 1) % screen(len(screenNames))
-			m.syncCursor()
-			return m, nil
-		case key.Matches(msg, m.keys.Right):
-			m.screen = (m.screen + 1) % screen(len(screenNames))
+		case key.Matches(msg, m.keys.Left, m.keys.Right):
+			m.pendingBulk = nil
+			delta := screen(1)
+			if key.Matches(msg, m.keys.Left) {
+				delta = -1
+			}
+			m.screen = (m.screen + screen(len(screenNames)) + delta) % screen(len(screenNames))
+			if m.screen == screenDetail {
+				return m.openDetail(m.selectedID)
+			}
+			if m.screen == screenSearch && !m.showingSavedView() {
+				m.search.Focus()
+			}
 			m.syncCursor()
 			return m, nil
 		case key.Matches(msg, m.keys.Up):
 			return m.moveCursor(-1), nil
 		case key.Matches(msg, m.keys.Down):
 			return m.moveCursor(1), nil
+		case m.screen == screenSearch && key.Matches(msg, m.keys.Cancel):
+			m.search.Focus()
+			return m, nil
 		case key.Matches(msg, m.keys.Select):
-			if m.screen == screenSearch {
-				return m, m.searchCmd()
+			if m.screen == screenSearch && !m.showingSavedView() && len(m.searchHits) == 0 {
+				m.search.Focus()
+				return m, nil
 			}
 			if m.screen == screenViews {
 				selected := m.selectedViewName()
@@ -616,12 +673,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if selected == "" {
 				return m, nil
 			}
-			m.screen = screenDetail
-			if m.detail.Ticket.ID != selected {
-				m.detail = service.TicketDetailView{}
-				m.status = "loading " + selected
-			}
-			return m, m.loadDetail(selected)
+			return m.openDetail(selected)
 		case key.Matches(msg, m.keys.Style):
 			if m.screen != screenBoard {
 				return m, nil
@@ -696,7 +748,11 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dialog = newPromptDialog(dialogBulk, "", "Bulk Action", "move in_progress | assign agent:builder-1 | request-review | complete | claim | release", "")
 			return m, nil
 		case key.Matches(msg, m.keys.BulkApply):
-			return m, m.applyPendingBulk()
+			if m.screen == screenOps && m.pendingBulk != nil {
+				cmd := m.applyPendingBulk()
+				m.pendingBulk = nil
+				return m, cmd
+			}
 		}
 	}
 	return m, nil
@@ -722,6 +778,9 @@ func (m model) View() string {
 	}
 	header := strings.Join(tabs, " ")
 	body := m.bodyView()
+	if m.showingSavedView() {
+		body = "View " + render.SanitizeDisplayLine(m.activeView.Name) + " · esc clears the view\n" + body
+	}
 	if m.dialog.active() {
 		body = body + "\n\n" + m.dialogView()
 	}
@@ -765,11 +824,11 @@ func (m model) helpGuideView() string {
 		"  Board: aligned ticket table for the workspace. Kanban lanes are opt-in via t or --style kanban.",
 		"  Queues: available and pending work for the active actor.",
 		"  Detail: selected ticket, links, policy, git, runs, evidence, handoffs, and timeline.",
-		"  Search: query tickets, for example status=ready text~auth label=bug.",
+		"  Search: type a query and press enter. Enter opens a result, esc edits the query.",
 		"  Review: tickets waiting on the active actor's review.",
 		"  Owner: tickets waiting on human owner action.",
 		"  Inbox: approvals and derived operator inbox items.",
-		"  Views: saved searches and queues; enter runs the selected view.",
+		"  Views: enter runs a saved view. Press esc in that view to clear its filters.",
 		"  Ops: agents, dispatch queue, automation, sync health, conflicts, mentions, and bulk previews.",
 		"",
 		"Ticket Actions",
@@ -822,6 +881,9 @@ func (m model) bodyView() string {
 	case screenBoard:
 		return m.boardView()
 	case screenQueues:
+		if m.showingSavedView() {
+			return ticketsListView("Queue for "+string(m.queue.Actor), m.itemsForScreen(), m.cursor, m.width)
+		}
 		if m.actor == "" {
 			return render.EmptyState("Queues", "Set --actor, TRACKER_ACTOR, or actor.default to populate queues.")
 		}
@@ -829,14 +891,23 @@ func (m model) bodyView() string {
 	case screenDetail:
 		if m.detail.Ticket.ID == "" {
 			if strings.HasPrefix(m.status, "loading ") {
-				return render.EmptyState("Detail", "Loading "+m.selectedTicketID()+"…")
+				return render.EmptyState("Detail", "Loading "+m.selectedID+"…")
 			}
 			return render.EmptyState("Detail", "No ticket selected yet.")
 		}
 		return detailWithOrchestration(m.detail, m.runs, m.runDetail, m.runLaunch, m.timeline, m.collaboratorFilter)
 	case screenSearch:
+		if m.showingSavedView() {
+			return ticketsListView("Results", m.searchHits, m.cursor, m.width)
+		}
 		body := m.search.View() + "\n\n"
+		if !m.search.Focused() {
+			body += "esc edits the query\n"
+		}
 		if len(m.searchHits) == 0 {
+			if !m.search.Focused() && m.search.Value() != "" {
+				return body + render.EmptyState("Search", "No matching tickets.")
+			}
 			return body + render.EmptyState("Search", "Type a query and press enter.")
 		}
 		return body + ticketsListView("Search Results", m.searchHits, m.cursor, m.width)
@@ -992,11 +1063,15 @@ func (m model) readPanels(selectedID string, searchQuery string, status string) 
 	if searchQuery != "" {
 		parsed, err := contracts.ParseSearchQueryFlexible(searchQuery)
 		if err != nil {
-			return loadedMsg{err: err}
-		}
-		searchHits, err = m.queries.Search(ctx, parsed)
-		if err != nil {
-			return loadedMsg{err: err}
+			// An incomplete query must not block updates on the other tabs.
+			if m.screen == screenSearch {
+				status = err.Error()
+			}
+		} else {
+			searchHits, err = m.queries.Search(ctx, parsed)
+			if err != nil {
+				return loadedMsg{err: err}
+			}
 		}
 	}
 	detail := service.TicketDetailView{}
@@ -1034,7 +1109,32 @@ func (m model) readPanels(selectedID string, searchQuery string, status string) 
 	if err != nil {
 		return loadedMsg{err: err}
 	}
-	if selectedID == "" {
+	var switchScreen *screen
+	active := m.activeView
+	if active.Name != "" {
+		result, err := m.queries.RunSavedView(ctx, active.Name, m.explicitActor)
+		if err != nil {
+			return loadedMsg{err: err}
+		}
+		target := viewScreen(result.View.Kind)
+		if active.Kind == "" {
+			// Opening a view selects its first row. A refresh reuses the
+			// current selection and never forces a tab change.
+			switchScreen = &target
+		}
+		active = result.View
+		switch active.Kind {
+		case contracts.SavedViewKindBoard:
+			board = *result.Board
+		case contracts.SavedViewKindQueue:
+			queue = *result.Queue
+		case contracts.SavedViewKindSearch:
+			searchHits = result.Tickets
+		case contracts.SavedViewKindNext:
+			searchHits = nextTickets(*result.Next)
+		}
+	}
+	if selectedID == "" && switchScreen == nil {
 		selectedID = firstBoardTicketID(board)
 	}
 	if selectedID != "" {
@@ -1110,6 +1210,8 @@ func (m model) readPanels(selectedID string, searchQuery string, status string) 
 		searchHits:        searchHits,
 		selectedID:        selectedID,
 		selectedView:      selectedView,
+		activeView:        active,
+		switchScreen:      switchScreen,
 		actor:             actor,
 		actorErr:          actorErr,
 		status:            status,
@@ -1125,57 +1227,40 @@ func (m model) loadDetail(ticketID string) tea.Cmd {
 	return m.reload(ticketID, strings.TrimSpace(m.search.Value()), "detail synced")
 }
 
+func (m model) openDetail(id string) (model, tea.Cmd) {
+	m.screen = screenDetail
+	m.selectedID = id
+	if id == "" {
+		m.detail = service.TicketDetailView{}
+		m.status = "no ticket selected"
+		return m, nil
+	}
+	if m.detail.Ticket.ID != id {
+		m.detail = service.TicketDetailView{}
+		m.status = "loading " + id
+	}
+	return m, m.loadDetail(id)
+}
+
+func viewScreen(kind contracts.SavedViewKind) screen {
+	switch kind {
+	case contracts.SavedViewKindBoard:
+		return screenBoard
+	case contracts.SavedViewKindQueue:
+		return screenQueues
+	default:
+		return screenSearch
+	}
+}
+
+func (m model) showingSavedView() bool {
+	return m.activeView.Name != "" && viewScreen(m.activeView.Kind) == m.screen
+}
+
 func (m model) loadSavedView(name string) tea.Cmd {
-	return m.trackReload(func() tea.Msg {
-		result, err := m.queries.RunSavedView(context.Background(), name, m.actor)
-		if err != nil {
-			return loadedMsg{err: err}
-		}
-		msg := loadedMsg{selectedView: name, status: fmt.Sprintf("loaded view %s", name)}
-		switch result.View.Kind {
-		case contracts.SavedViewKindBoard:
-			target := screenBoard
-			msg.switchScreen = &target
-			if result.Board != nil {
-				msg.board = *result.Board
-				msg.selectedID = firstBoardTicketID(*result.Board)
-				msg.detail = service.TicketDetailView{}
-			}
-			msg.status = fmt.Sprintf("loaded board view %s", name)
-		case contracts.SavedViewKindSearch:
-			target := screenSearch
-			msg.switchScreen = &target
-			msg.searchHits = result.Tickets
-			if len(result.Tickets) > 0 {
-				msg.selectedID = result.Tickets[0].ID
-			}
-			msg.status = fmt.Sprintf("loaded search view %s", name)
-		case contracts.SavedViewKindQueue:
-			target := screenQueues
-			msg.switchScreen = &target
-			if result.Queue != nil {
-				msg.queue = *result.Queue
-				items := queueItems(*result.Queue)
-				if len(items) > 0 {
-					msg.selectedID = items[0].ID
-				}
-			}
-			msg.actor = result.Actor
-			msg.status = fmt.Sprintf("loaded queue view %s", name)
-		case contracts.SavedViewKindNext:
-			target := screenSearch
-			msg.switchScreen = &target
-			if result.Next != nil {
-				msg.searchHits = nextTickets(*result.Next)
-				if len(msg.searchHits) > 0 {
-					msg.selectedID = msg.searchHits[0].ID
-				}
-			}
-			msg.actor = result.Actor
-			msg.status = fmt.Sprintf("loaded next view %s", name)
-		}
-		return msg
-	})
+	m.selectedView = name
+	m.activeView = contracts.SavedView{Name: name}
+	return m.reload("", "", "loaded view "+render.SanitizeDisplayLine(name))
 }
 
 func (m model) close() {
@@ -1201,6 +1286,9 @@ func (m model) itemsForScreen() []contracts.TicketSnapshot {
 		}
 		return items
 	case screenQueues:
+		if m.showingSavedView() {
+			return queueItems(m.queue)
+		}
 		return agentWorkItems(m.agentWork)
 	case screenReview:
 		return queueItems(m.review)
@@ -1235,9 +1323,13 @@ func (m *model) syncCursor() {
 		m.selectedView = m.savedViews[m.cursor].Name
 		return
 	}
+	if m.screen == screenDetail {
+		return
+	}
 	items := m.itemsForScreen()
 	if len(items) == 0 {
 		m.cursor = 0
+		m.selectedID = ""
 		return
 	}
 	for idx, ticket := range items {
@@ -1298,26 +1390,8 @@ func (m model) moveCursor(delta int) model {
 }
 
 func (m model) selectedTicketID() string {
-	switch m.screen {
-	case screenBoard, screenQueues, screenDetail, screenSearch, screenReview, screenOwner:
-	default:
-		return ""
-	}
-	if strings.TrimSpace(m.selectedID) != "" {
-		return m.selectedID
-	}
-	items := m.itemsForScreen()
-	if len(items) == 0 {
-		return ""
-	}
-	if m.cursor >= len(items) {
-		m.cursor = len(items) - 1
-	}
-	if m.cursor < 0 {
-		m.cursor = 0
-	}
-	m.selectedID = items[m.cursor].ID
-	return m.selectedID
+	ticket, _ := m.selectedTicket()
+	return ticket.ID
 }
 
 func (m model) selectedViewName() string {
@@ -1338,19 +1412,14 @@ func (m model) selectedViewName() string {
 }
 
 func (m model) selectedTicket() (contracts.TicketSnapshot, bool) {
-	id := m.selectedTicketID()
-	if id == "" {
+	if m.screen == screenDetail {
+		return m.detail.Ticket, m.detail.Ticket.ID != ""
+	}
+	items := m.itemsForScreen()
+	if m.cursor < 0 || m.cursor >= len(items) {
 		return contracts.TicketSnapshot{}, false
 	}
-	if m.detail.Ticket.ID == id {
-		return m.detail.Ticket, true
-	}
-	for _, ticket := range m.itemsForScreen() {
-		if ticket.ID == id {
-			return ticket, true
-		}
-	}
-	return contracts.TicketSnapshot{}, false
+	return items[m.cursor], true
 }
 
 func (m model) dialogView() string {
@@ -1374,9 +1443,13 @@ func (m model) dialogView() string {
 		for idx, field := range m.dialog.Fields {
 			prefix := cursorPrefix(idx == m.dialog.Focus)
 			lines = append(lines, fmt.Sprintf("%s%s", prefix, field.Label))
-			lines = append(lines, field.Input.View())
+			if field.Area != nil {
+				lines = append(lines, field.Area.View())
+			} else {
+				lines = append(lines, field.Input.View())
+			}
 		}
-		lines = append(lines, "", "enter submits current field, tab moves focus")
+		lines = append(lines, "", "enter submits current field, tab moves focus, ctrl+j adds a description line")
 	}
 	return style.Render(strings.Join(lines, "\n"))
 }
@@ -1426,7 +1499,12 @@ func (m model) updateDialog(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		var cmd tea.Cmd
-		m.dialog.Fields[m.dialog.Focus].Input, cmd = m.dialog.Fields[m.dialog.Focus].Input.Update(msg)
+		field := &m.dialog.Fields[m.dialog.Focus]
+		if field.Area != nil {
+			*field.Area, cmd = field.Area.Update(msg)
+		} else {
+			field.Input, cmd = field.Input.Update(msg)
+		}
 		return m, cmd
 	default:
 		return m, nil
@@ -1435,10 +1513,17 @@ func (m model) updateDialog(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m *model) focusDialogField() {
 	for idx := range m.dialog.Fields {
-		if idx == m.dialog.Focus {
-			m.dialog.Fields[idx].Input.Focus()
+		field := &m.dialog.Fields[idx]
+		if field.Area != nil {
+			if idx == m.dialog.Focus {
+				field.Area.Focus()
+			} else {
+				field.Area.Blur()
+			}
+		} else if idx == m.dialog.Focus {
+			field.Input.Focus()
 		} else {
-			m.dialog.Fields[idx].Input.Blur()
+			field.Input.Blur()
 		}
 	}
 }
@@ -1502,6 +1587,20 @@ func newEditDialog(ticket contracts.TicketSnapshot) dialogState {
 }
 
 func newFormField(keyName string, label string, required bool, placeholder string, value string) formField {
+	field := formField{Key: keyName, Label: label, Required: required, Placeholder: placeholder, Original: value}
+	if keyName == "description" {
+		area := textarea.New()
+		area.ShowLineNumbers = false
+		area.MaxHeight = 0
+		area.SetWidth(72)
+		area.SetHeight(5)
+		area.Placeholder = render.SanitizeDisplayLine(placeholder)
+		area.KeyMap.InsertNewline = key.NewBinding(key.WithKeys("ctrl+j"))
+		area.SetValue(render.SanitizeDisplay(value))
+		field.Area = &area
+		field.Initial = area.Value()
+		return field
+	}
 	input := textinput.New()
 	input.Prompt = ""
 	placeholder = render.SanitizeDisplayLine(placeholder)
@@ -1513,7 +1612,9 @@ func newFormField(keyName string, label string, required bool, placeholder strin
 	input.Placeholder = placeholder
 	input.SetValue(value)
 	input.Width = 72
-	return formField{Key: keyName, Label: label, Required: required, Placeholder: placeholder, Input: input}
+	field.Input = input
+	field.Initial = input.Value()
+	return field
 }
 
 func queueItems(queue service.QueueView) []contracts.TicketSnapshot {
@@ -1934,18 +2035,23 @@ func opsView(dashboard service.DashboardSummaryView, agents []service.AgentDetai
 	sections = append(sections, render.RenderTable([]string{"Rule", "State", "Actions"}, explainRows, render.TableOptions{Title: "Automation Explain", Width: width}))
 	bulkRows := [][]string{}
 	switch {
+	case pendingBulk != nil && lastBulk != nil:
+		action := strings.TrimSpace(fmt.Sprintf("%s %s%s", pendingBulk.Kind, pendingBulk.Status, pendingBulk.Assignee))
+		bulkRows = append(bulkRows,
+			[]string{"pending", render.SanitizeDisplayLine(action)},
+			[]string{"tickets", fmt.Sprintf("%d total, %d failed preview", len(pendingBulk.TicketIDs), lastBulk.Summary.Failed)},
+			[]string{"scope", render.SanitizeDisplayLine(strings.Join(pendingBulk.TicketIDs, ", "))},
+			[]string{"apply", "press y to apply this preview"},
+		)
 	case lastBulk != nil:
 		bulkRows = append(bulkRows,
 			[]string{"last_batch", render.SanitizeDisplayLine(lastBulk.BatchID)},
 			[]string{"kind", render.SanitizeDisplayLine(string(lastBulk.Preview.Kind))},
 			[]string{"total", fmt.Sprintf("%d ok=%d failed=%d skipped=%d", lastBulk.Summary.Total, lastBulk.Summary.Succeeded, lastBulk.Summary.Failed, lastBulk.Summary.Skipped)},
 		)
-	case pendingBulk != nil:
-		bulkRows = append(bulkRows, []string{"pending", fmt.Sprintf("%s on %d tickets", render.SanitizeDisplayLine(string(pendingBulk.Kind)), len(pendingBulk.TicketIDs))})
 	default:
 		bulkRows = append(bulkRows, []string{"next", "press b to preview a bulk action for the current ticket list"})
 	}
-	bulkRows = append(bulkRows, []string{"apply", "press y to apply the last preview"})
 	sections = append(sections, render.RenderTable([]string{"Item", "Value"}, bulkRows, render.TableOptions{Title: "Bulk Preview", Width: width}))
 	return strings.Join(sections, "\n\n")
 }

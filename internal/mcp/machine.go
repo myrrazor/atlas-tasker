@@ -203,7 +203,11 @@ func publicAttention(report app.AttentionReport, includePaths bool) map[string]a
 	if kind == "" {
 		kind = "attention"
 	}
-	return map[string]any{"kind": kind, "items": items, "unavailable": missing}
+	total := 0
+	for _, count := range report.Counts {
+		total += count
+	}
+	return map[string]any{"kind": kind, "items": items, "unavailable": missing, "total": total, "has_more": report.HasMore, "failed_workspaces": report.Failed}
 }
 
 func publicMachineSettings(settings app.MachineSettings) map[string]any {

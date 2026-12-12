@@ -116,6 +116,12 @@ func runDispatchBulk(cmd *cobra.Command, _ []string) error {
 	actorRaw, _ := cmd.Flags().GetString("actor")
 	reason, _ := cmd.Flags().GetString("reason")
 	agentID, _ := cmd.Flags().GetString("agent")
+	if dryRun && strings.TrimSpace(agentID) != "" {
+		agentID = service.NormalizeDispatchAgentID(agentID)
+		if agentID == "" {
+			return apperr.New(apperr.CodeInvalidInput, "agent id is required")
+		}
+	}
 	ticketIDs, source, err := bulkTargetTicketIDs(ctx, workspace, cmd)
 	if err != nil {
 		return err

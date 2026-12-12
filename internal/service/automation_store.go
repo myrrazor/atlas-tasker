@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,20 +34,22 @@ func (s AutomationStore) ListRules() ([]contracts.AutomationRule, error) {
 		return nil, fmt.Errorf("read automations dir: %w", err)
 	}
 	rules := make([]contracts.AutomationRule, 0, len(entries))
+	var failures []error
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".toml") {
 			continue
 		}
 		rule, err := s.LoadRule(strings.TrimSuffix(entry.Name(), ".toml"))
 		if err != nil {
-			return nil, err
+			failures = append(failures, fmt.Errorf("%s: %w", entry.Name(), err))
+			continue
 		}
 		rules = append(rules, rule)
 	}
 	sort.Slice(rules, func(i, j int) bool {
 		return rules[i].Name < rules[j].Name
 	})
-	return rules, nil
+	return rules, errors.Join(failures...)
 }
 
 func (s AutomationStore) LoadRule(name string) (contracts.AutomationRule, error) {

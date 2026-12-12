@@ -59,12 +59,22 @@ func scheduleTestTicket(id string, status contracts.Status, now time.Time) contr
 }
 
 func TestHumanScheduleSetTickAndClear(t *testing.T) {
+	root, ctx, actions, queries, tickets, now := setupScheduleTest(t, nil)
+	cfg, err := config.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Notifications.FileEnabled = true
+	cfg.Notifications.FilePath = ".tracker/test-reminders.log"
+	sinks, err := BuildNotifier(root, cfg, nil, SubscriptionResolver{Store: SubscriptionStore{Root: root}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	var notified []contracts.Event
-	notifier := notifierFunc(func(_ context.Context, event contracts.Event) error {
+	actions.Notifier = notifierFunc(func(ctx context.Context, event contracts.Event) error {
 		notified = append(notified, event)
-		return nil
+		return sinks.Notify(ctx, event)
 	})
-	_, ctx, actions, queries, tickets, now := setupScheduleTest(t, notifier)
 	ticket := scheduleTestTicket("APP-1", contracts.StatusReady, now)
 	if err := tickets.CreateTicket(ctx, ticket); err != nil {
 		t.Fatalf("create ticket: %v", err)
@@ -102,6 +112,10 @@ func TestHumanScheduleSetTickAndClear(t *testing.T) {
 	if len(notified) < 2 || notified[len(notified)-1].Type != contracts.EventTicketScheduleTriggered {
 		t.Fatalf("expected triggered schedule notification, got %#v", notified)
 	}
+	log, err := queries.NotificationLog(1)
+	if err != nil || len(log) != 1 || len(log[0].Recipients) != 1 || log[0].Recipients[0] != "human:alex" {
+		t.Fatalf("missing human recipient: %#v err=%v", log, err)
+	}
 
 	second, err := actions.TickSchedules(ctx, dueAt.Add(time.Hour), contracts.Actor("human:owner"), "scheduled tick")
 	if err != nil {
@@ -129,8 +143,9 @@ func TestHumanScheduleSetTickAndClear(t *testing.T) {
 
 func TestAgentScheduleLaunchesConfiguredCommand(t *testing.T) {
 	root, ctx, actions, queries, tickets, now := setupScheduleTest(t, nil)
+	t.Chdir(filepath.Join(root, "projects"))
 	marker := filepath.Join(root, "scheduled-agent.marker")
-	if _, err := actions.SetAgentAuto(ctx, "builder-1", AgentAutoModeCommand, []string{"/usr/bin/touch", marker}, contracts.Actor("human:owner"), "launch scheduled worker"); err != nil {
+	if _, err := actions.SetAgentAuto(ctx, "builder-1", AgentAutoModeCommand, []string{"/usr/bin/touch", filepath.Base(marker)}, contracts.Actor("human:owner"), "launch scheduled worker"); err != nil {
 		t.Fatalf("set agent auto: %v", err)
 	}
 	ticket := scheduleTestTicket("APP-2", contracts.StatusReady, now)
@@ -156,6 +171,9 @@ func TestAgentScheduleLaunchesConfiguredCommand(t *testing.T) {
 	}
 	if _, err := os.Stat(marker); err != nil {
 		t.Fatalf("expected scheduled command marker: %v", err)
+	}
+	if _, err := os.Stat(filepath.Base(marker)); !os.IsNotExist(err) {
+		t.Fatalf("command wrote to caller directory: %v", err)
 	}
 	wakeup, err := queries.AgentWakeup(ctx, result.Entries[0].WakeupID)
 	if err != nil {
@@ -192,6 +210,137 @@ func TestAgentScheduleDefaultsToPendingWakeup(t *testing.T) {
 	wakeup, err := queries.AgentWakeup(ctx, result.Entries[0].WakeupID)
 	if err != nil || wakeup.State != AgentWakeupPending || wakeup.Mode != AgentAutoModeNotify {
 		t.Fatalf("unexpected pending wakeup: %#v err=%v", wakeup, err)
+	}
+	if _, err := actions.AssignTicket(ctx, ticket.ID, "human:alex", "human:owner", "new owner"); err != nil {
+		t.Fatal(err)
+	}
+	view, err := queries.Schedule(ctx, ScheduleQuery{From: now.Add(time.Minute)})
+	if err != nil || len(view.Entries) != 1 || view.Entries[0].Runner != "agent:builder-1" || view.Entries[0].State != ScheduleStateAgentReady {
+		t.Fatalf("reassignment rewrote a pending wakeup: %#v err=%v", view.Entries, err)
+	}
+}
+
+func TestAgentScheduleChecksProfileAtTrigger(t *testing.T) {
+	root, ctx, actions, queries, tickets, now := setupScheduleTest(t, nil)
+	marker := filepath.Join(root, "disabled.marker")
+	if _, err := actions.SetAgentAuto(ctx, "builder-1", AgentAutoModeCommand, []string{"/usr/bin/touch", marker}, "human:owner", "local marker"); err != nil {
+		t.Fatal(err)
+	}
+	ticket := scheduleTestTicket("APP-1", contracts.StatusReady, now)
+	if err := tickets.CreateTicket(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+	due := now.Add(time.Minute)
+	if _, err := actions.SetTicketSchedule(ctx, ticket.ID, due, "agent:builder-1", "human:owner", "set reminder"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := actions.SetAgentEnabled(ctx, "builder-1", false, "human:owner", "pause worker"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := actions.TickSchedules(ctx, due, "human:owner", "due")
+	if err != nil || len(result.Entries) != 1 || result.Entries[0].State != ScheduleStateFailed || !strings.Contains(result.Entries[0].Error, "disabled") {
+		t.Fatalf("expected explicit disabled result: %#v err=%v", result, err)
+	}
+	view, err := queries.Schedule(ctx, ScheduleQuery{})
+	if err != nil || len(view.Entries) != 1 || !strings.Contains(view.Entries[0].Ticket.Schedule.Error, "disabled") {
+		t.Fatalf("missing persisted failure: %#v err=%v", view.Entries, err)
+	}
+	wakeups, err := queries.AgentWakeups(ctx, "builder-1")
+	if err != nil || len(wakeups) != 0 {
+		t.Fatalf("unexpected wakeups: %#v err=%v", wakeups, err)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("disabled command ran: %v", err)
+	}
+}
+
+func TestScheduleBusyLeavesScheduleDueAndProtectsReplacement(t *testing.T) {
+	root, ctx, actions, queries, tickets, now := setupScheduleTest(t, nil)
+	ticket := scheduleTestTicket("APP-1", contracts.StatusReady, now)
+	if err := tickets.CreateTicket(ctx, ticket); err != nil {
+		t.Fatal(err)
+	}
+	due := now.Add(time.Minute)
+	initial, err := actions.SetTicketSchedule(ctx, ticket.ID, due, "agent:builder-1", "human:owner", "set reminder")
+	if err != nil {
+		t.Fatal(err)
+	}
+	actions.LockManager = FileLockManager{Root: root, Wait: 20 * time.Millisecond, RetryEvery: time.Millisecond}
+	unlock, err := actions.LockManager.Acquire(ctx, "hold workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = actions.TickSchedules(ctx, due, "human:owner", "busy")
+	if unlockErr := unlock(); unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if apperr.CodeOf(err) != apperr.CodeBusy {
+		t.Fatalf("expected busy, got %v", err)
+	}
+	for _, want := range []int{1, 0} {
+		result, err := actions.TickSchedules(ctx, due, "human:owner", "retry")
+		if err != nil || len(result.Entries) != want {
+			t.Fatalf("expected %d triggers: %#v err=%v", want, result, err)
+		}
+	}
+	if wakeups, err := queries.AgentWakeups(ctx, "builder-1"); err != nil || len(wakeups) != 1 {
+		t.Fatalf("expected one wakeup: %#v err=%v", wakeups, err)
+	}
+	later := due.Add(time.Hour)
+	if _, err := actions.SetTicketSchedule(ctx, ticket.ID, later, "agent:builder-1", "human:owner", "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := actions.triggerTicketSchedule(ctx, initial, later, "human:owner", "stale tick"); apperr.CodeOf(err) != apperr.CodeConflict {
+		t.Fatalf("stale tick should refuse replacement: %v", err)
+	}
+	current, err := tickets.GetTicket(ctx, ticket.ID)
+	if err != nil || current.Schedule == nil || !current.Schedule.At.Equal(later) || !current.Schedule.TriggeredAt.IsZero() {
+		t.Fatalf("replacement was consumed: %#v err=%v", current.Schedule, err)
+	}
+}
+
+func TestHumanScheduleDeliveryAndReassignment(t *testing.T) {
+	for _, want := range []ScheduleState{ScheduleStateTriggered, ScheduleStateFailed} {
+		t.Run(string(want), func(t *testing.T) {
+			root, ctx, actions, queries, tickets, now := setupScheduleTest(t, nil)
+			ticket := scheduleTestTicket("APP-1", contracts.StatusReady, now)
+			if err := tickets.CreateTicket(ctx, ticket); err != nil {
+				t.Fatal(err)
+			}
+			due := now.Add(time.Hour)
+			if _, err := actions.SetTicketSchedule(ctx, ticket.ID, due, "human:alex", "human:owner", "set reminder"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := actions.AssignTicket(ctx, ticket.ID, "human:blair", "human:owner", "before firing"); err != nil {
+				t.Fatal(err)
+			}
+			if want == ScheduleStateFailed {
+				cfg, err := config.Load(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg.Notifications.FileEnabled = true
+				cfg.Notifications.FilePath = "projects" // existing directory
+				actions.Notifier, err = BuildNotifier(root, cfg, nil, SubscriptionResolver{Store: SubscriptionStore{Root: root}})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := actions.TickSchedules(ctx, due, "human:owner", "due")
+			if err != nil || len(result.Entries) != 1 || result.Entries[0].State != want || result.Entries[0].Runner != "human:blair" {
+				t.Fatalf("unexpected delivery: %#v err=%v", result, err)
+			}
+			if _, err := actions.AssignTicket(ctx, ticket.ID, "agent:builder-1", "human:owner", "after firing"); err != nil {
+				t.Fatal(err)
+			}
+			view, err := queries.Schedule(ctx, ScheduleQuery{From: due})
+			if err != nil || len(view.Entries) != 1 || view.Entries[0].Runner != "human:blair" || view.Entries[0].State != want {
+				t.Fatalf("reassignment rewrote history: %#v err=%v", view.Entries, err)
+			}
+			if want == ScheduleStateFailed && view.Entries[0].DeliveryError == "" {
+				t.Fatal("failed delivery needs a reason")
+			}
+		})
 	}
 }
 

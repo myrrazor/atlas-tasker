@@ -42,9 +42,11 @@ func contextTool(tc ToolContext, args map[string]any) (any, error) {
 		setupErrors = append(setupErrors, actor.SetupError)
 	}
 	if project != "" {
-		if _, keys, ok := resolveNamedProject(projects, project); !ok {
+		ref, keys, ok := resolveNamedProject(projects, project)
+		if !ok {
 			return nil, apperr.New(apperr.CodeNotFound, fmt.Sprintf("unknown project %q; known projects: %s", project, strings.Join(keys, ", ")))
 		}
+		project = ref.Key
 	}
 	workspaceID, err := loadWorkspaceIdentity(tc)
 	if err != nil {

@@ -144,15 +144,17 @@ func runScheduleTick(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	pretty := fmt.Sprintf("schedule tick at %s: %d handled", result.At.Format(timeRFC3339), len(result.Entries))
-	md := fmt.Sprintf("## Schedule Tick\n\n- At: `%s`\n- Handled: %d\n", result.At.Format(timeRFC3339), len(result.Entries))
+	handled := len(result.Entries) - result.Skipped
+	pretty := fmt.Sprintf("schedule tick at %s: %d handled, %d skipped", result.At.Format(timeRFC3339), handled, result.Skipped)
+	md := fmt.Sprintf("## Schedule Tick\n\n- At: `%s`\n- Handled: %d\n- Skipped: %d\n", result.At.Format(timeRFC3339), handled, result.Skipped)
 	for _, entry := range result.Entries {
 		md += fmt.Sprintf("- `%s` %s `%s`", entry.TicketID, entry.State, entry.Runner)
+		pretty += fmt.Sprintf("\n- %s %s %s", entry.TicketID, entry.State, entry.Runner)
 		if entry.Error != "" {
 			md += ": " + entry.Error
+			pretty += ": " + entry.Error
 		}
 		md += "\n"
-		pretty += fmt.Sprintf("\n- %s %s %s", entry.TicketID, entry.State, entry.Runner)
 	}
 	return writeCommandOutput(cmd, result, md, pretty)
 }
@@ -192,7 +194,7 @@ func scheduleEntriesPretty(entries []service.ScheduleEntry) string {
 	}
 	lines := []string{"SCHEDULE"}
 	for _, entry := range entries {
-		lines = append(lines, fmt.Sprintf("- %s %s %s %s", entry.Ticket.Schedule.At.Format(timeRFC3339), entry.Ticket.ID, entry.State, entry.Runner))
+		lines = append(lines, fmt.Sprintf("- %s %s %s %s%s", entry.Ticket.Schedule.At.Format(timeRFC3339), entry.Ticket.ID, entry.State, entry.Runner, scheduleFailureDetail(entry)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -203,9 +205,19 @@ func scheduleEntriesMarkdown(entries []service.ScheduleEntry) string {
 	}
 	lines := []string{"## Schedule", ""}
 	for _, entry := range entries {
-		lines = append(lines, fmt.Sprintf("- `%s` **%s** — %s with `%s`", entry.Ticket.Schedule.At.Format(timeRFC3339), entry.Ticket.ID, entry.State, entry.Runner))
+		lines = append(lines, fmt.Sprintf("- `%s` **%s** — %s with `%s`%s", entry.Ticket.Schedule.At.Format(timeRFC3339), entry.Ticket.ID, entry.State, entry.Runner, scheduleFailureDetail(entry)))
 	}
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func scheduleFailureDetail(entry service.ScheduleEntry) string {
+	if entry.DeliveryError != "" {
+		return " — " + entry.DeliveryError
+	}
+	if entry.Ticket.Schedule.Error != "" {
+		return " — " + entry.Ticket.Schedule.Error
+	}
+	return ""
 }
 
 func completionHistoryPretty(history []service.CompletionEntry) string {

@@ -1,7 +1,7 @@
 package events
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -43,7 +43,7 @@ func (l *Log) AppendEvent(_ context.Context, event contracts.Event) error {
 		return fmt.Errorf("event_id %d must be greater than %d", event.EventID, lastID)
 	}
 
-	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(filePath, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o644)
 	if err != nil {
 		return fmt.Errorf("open event file: %w", err)
 	}
@@ -52,6 +52,21 @@ func (l *Log) AppendEvent(_ context.Context, event contracts.Event) error {
 	raw, err := json.Marshal(event)
 	if err != nil {
 		return fmt.Errorf("marshal event: %w", err)
+	}
+	// Readers accept valid older records that end at EOF without a final LF.
+	// Keep the next event a separate record in the same append operation.
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat event file: %w", err)
+	}
+	if info.Size() > 0 {
+		var last [1]byte
+		if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
+			return fmt.Errorf("read event terminator: %w", err)
+		}
+		if last[0] != '\n' {
+			raw = append([]byte{'\n'}, raw...)
+		}
 	}
 	if _, err := file.Write(append(raw, '\n')); err != nil {
 		return fmt.Errorf("append event: %w", err)
@@ -119,16 +134,18 @@ func readEventFile(path string) ([]contracts.Event, error) {
 	defer file.Close()
 
 	events := make([]contracts.Event, 0)
-	scanner := bufio.NewScanner(file)
 	line := 0
-	for scanner.Scan() {
+	for record, err := range storage.EventLines(file) {
+		if err != nil {
+			return nil, fmt.Errorf("scan event file %s: %w", path, err)
+		}
 		line++
-		raw := strings.TrimSpace(scanner.Text())
-		if raw == "" {
+		raw := bytes.TrimSpace(record)
+		if len(raw) == 0 {
 			continue
 		}
 		var event contracts.Event
-		if err := json.Unmarshal([]byte(raw), &event); err != nil {
+		if err := json.Unmarshal(raw, &event); err != nil {
 			return nil, fmt.Errorf("decode event line %d in %s: %w", line, path, err)
 		}
 		event = contracts.NormalizeEvent(event)
@@ -136,9 +153,6 @@ func readEventFile(path string) ([]contracts.Event, error) {
 			return nil, fmt.Errorf("invalid event line %d in %s: %w", line, path, err)
 		}
 		events = append(events, event)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan event file %s: %w", path, err)
 	}
 	return events, nil
 }

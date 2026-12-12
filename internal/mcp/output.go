@@ -9,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/myrrazor/atlas-tasker/internal/service"
 )
 
 type pageResult struct {
@@ -87,6 +89,13 @@ func applyResultLimits(kind string, generatedAt time.Time, payload any, opts Opt
 	if !writer.Truncated {
 		return result, false, nil
 	}
+	fits := func(candidate any) bool {
+		raw, err := json.Marshal(toolResult(kind, generatedAt, candidate))
+		return err == nil && len(raw) < opts.MaxResultBytes
+	}
+	if compact := compactTicketResult(result["payload"], fits); compact != nil && fits(compact) {
+		return toolResult(kind, generatedAt, compact), true, nil
+	}
 	limited := toolResult(kind, generatedAt, map[string]any{
 		"truncated":        true,
 		"original_bytes":   writer.BytesSeen,
@@ -130,6 +139,12 @@ const (
 
 func textFallback(kind string, payload any, truncated bool, maxTokensEstimate int) string {
 	maxChars := fallbackMaxChars(maxTokensEstimate)
+	// Text-only clients should see the outcome before any large ticket snapshots.
+	if envelope, ok := payload.(map[string]any); ok && kind == "atlas.ticket.bulk" {
+		if bulk, ok := envelope["payload"].(service.BulkOperationResult); ok {
+			payload = bulkReceipt(bulk)
+		}
+	}
 	if display := extractDisplayText(payload); display != "" {
 		text := limitDisplayText(display, maxChars)
 		if truncated {

@@ -104,6 +104,9 @@ func runIntegrationsInstallWizard(cmd *cobra.Command, targets []integrations.Tar
 		results = append(results, result)
 		names = append(names, string(target))
 		lines = append(lines, fmt.Sprintf("installed %s guidance into %s", target, result.InstructionFile))
+		for _, path := range result.Collisions {
+			lines = append(lines, "kept custom file at "+path+" (skill collision)")
+		}
 	}
 	summary := integrationInstallSummary{
 		Kind:     "integrations_install",

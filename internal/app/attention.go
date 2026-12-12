@@ -13,15 +13,27 @@ func (a *App) Attention(ctx context.Context, opts AttentionOptions) (AttentionRe
 	if limit <= 0 {
 		limit = 50
 	}
-	report := AttentionReport{Kind: "attention"}
-	workspaces, err := a.ListWorkspaces(ctx, ListOptions{IncludeHidden: a.snapshotSettings().Home.ShowHidden})
+	report := AttentionReport{Kind: "attention", Counts: make(map[string]int)}
+	// The sidebar needs counts for every workspace, even when the feed is full.
+	add := func(item AttentionItem) {
+		report.Counts[item.WorkspaceID]++
+		if len(report.Items) < limit {
+			report.Items = append(report.Items, item)
+		} else {
+			report.HasMore = true
+		}
+	}
+	workspaces, err := a.ListWorkspaces(ctx, ListOptions{IncludeHidden: opts.IncludeHidden || a.snapshotSettings().Home.ShowHidden})
 	if err != nil {
 		return AttentionReport{}, err
 	}
 	for _, rec := range workspaces {
+		if opts.WorkspaceID != "" && rec.WorkspaceID != opts.WorkspaceID {
+			continue
+		}
 		if rec.Health != HealthAvailable {
 			report.Missing = append(report.Missing, rec)
-			report.Items = append(report.Items, AttentionItem{
+			add(AttentionItem{
 				WorkspaceID: rec.WorkspaceID,
 				Path:        rec.Path,
 				DisplayName: rec.DisplayName,
@@ -42,8 +54,10 @@ func (a *App) Attention(ctx context.Context, opts AttentionOptions) (AttentionRe
 		}
 		queue, err := ws.Queries.Queue(ctx, actor)
 		if err != nil {
+			report.Failed++
 			continue
 		}
+		report.Counts[rec.WorkspaceID] = 0
 		order := []service.QueueCategory{
 			service.QueueBlockedForMe,
 			service.QueueStaleClaims,
@@ -55,10 +69,7 @@ func (a *App) Attention(ctx context.Context, opts AttentionOptions) (AttentionRe
 		}
 		for _, cat := range order {
 			for _, entry := range queue.Categories[cat] {
-				if len(report.Items) >= limit {
-					return report, nil
-				}
-				report.Items = append(report.Items, AttentionItem{
+				add(AttentionItem{
 					WorkspaceID: rec.WorkspaceID,
 					Path:        rec.Path,
 					DisplayName: rec.DisplayName,
@@ -103,19 +114,23 @@ func (a *App) Search(ctx context.Context, opts SearchOptions) (SearchReport, err
 	}
 	for _, rec := range workspaces {
 		if rec.Health != HealthAvailable {
+			report.Unavailable++
 			continue
 		}
 		ws, err := a.hub.Bind(ctx, rec.WorkspaceID)
 		if err != nil {
+			report.Unavailable++
 			continue
 		}
 		tickets, err := ws.Queries.Search(ctx, query)
 		if err != nil {
+			report.Failed++
 			continue
 		}
 		for _, ticket := range tickets {
 			if len(report.Hits) >= limit {
-				return report, nil
+				report.HasMore = true
+				break
 			}
 			report.Hits = append(report.Hits, SearchHit{
 				WorkspaceID: rec.WorkspaceID,
