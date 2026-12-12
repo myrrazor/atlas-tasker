@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
 )
 
@@ -134,7 +135,7 @@ func validateLineage(tickets map[string]contracts.TicketSnapshot, kind LinkKind,
 	visit = func(from, id string) error {
 		if active, seen := visiting[id]; seen {
 			if active {
-				return fmt.Errorf("%s link creates cycle: %s -> %s", kind, from, id)
+				return apperr.New(apperr.CodeConflict, fmt.Sprintf("%s link creates cycle: %s -> %s", kind, from, id))
 			}
 			return nil
 		}

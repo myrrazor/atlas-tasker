@@ -103,6 +103,45 @@ func newWebHarness(t *testing.T, readOnly bool) webHarness {
 	}
 }
 
+func TestDependencyCycleIsConflictNotBusy(t *testing.T) {
+	h := newWebHarness(t, false)
+	ctx := context.Background()
+	other, err := h.actions.CreateTrackedTicket(ctx, contracts.TicketSnapshot{
+		Project: "WEB", Title: "Other", Type: contracts.TicketTypeTask,
+		Status: contracts.StatusReady, Priority: contracts.PriorityMedium,
+		CreatedAt: h.now, UpdatedAt: h.now, SchemaVersion: contracts.CurrentSchemaVersion,
+	}, "human:owner", "seed other")
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       "http://127.0.0.1",
+	}
+	first := h.doAuthed(t, http.MethodPost, "/actions/tickets/"+other.ID+"/link", url.Values{
+		"csrf_token": {"test-csrf"},
+		"other_id":   {h.ticketID},
+		"kind":       {"blocked_by"},
+		"reason":     {"dependency"},
+	}.Encode(), headers)
+	if first.code != http.StatusSeeOther {
+		t.Fatalf("first link status=%d body=%s", first.code, first.body)
+	}
+	headers["Accept"] = "application/json"
+	cycle := h.doAuthed(t, http.MethodPost, "/actions/tickets/"+h.ticketID+"/link", url.Values{
+		"csrf_token": {"test-csrf"},
+		"other_id":   {other.ID},
+		"kind":       {"blocked_by"},
+		"reason":     {"cycle"},
+	}.Encode(), headers)
+	if cycle.code != http.StatusConflict {
+		t.Fatalf("cycle status=%d body=%s", cycle.code, cycle.body)
+	}
+	if strings.Contains(cycle.body, `"code":"busy"`) || strings.Contains(cycle.body, `"exit":6`) || !strings.Contains(cycle.body, `"code":"conflict"`) || !strings.Contains(cycle.body, "cycle") {
+		t.Fatalf("body %s", cycle.body)
+	}
+}
+
 func TestNewServerRejectsNonLoopbackHost(t *testing.T) {
 	h := newWebHarness(t, false)
 	cfg := Config{

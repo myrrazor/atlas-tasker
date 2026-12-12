@@ -228,3 +228,26 @@ func TestTicketCreateResolvesTemplateDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("expected missing template/type rejection, got: %v", err)
 	}
 }
+
+func TestDependencyCycleIsConflictNotBusy(t *testing.T) {
+	s := seededTicketServer(t)
+	link := func(id, other string) error {
+		t.Helper()
+		_, err := s.CallTool(t.Context(), "atlas.ticket.link", map[string]any{
+			"ticket_id": id, "other_id": other, "kind": "blocked_by", "actor": "human:owner", "reason": "dependency",
+		})
+		return err
+	}
+	if err := link("APP-2", "APP-1"); err != nil {
+		t.Fatal(err)
+	}
+	err := link("APP-1", "APP-2")
+	if apperr.CodeOf(err) != apperr.CodeConflict || apperr.ExitCode(err) != 4 {
+		t.Fatalf("code=%s exit=%d err=%v", apperr.CodeOf(err), apperr.ExitCode(err), err)
+	}
+	_, env := redactCallToolError(err, false)
+	raw, marshalErr := json.Marshal(env)
+	if marshalErr != nil || !strings.Contains(string(raw), `"code":"conflict"`) || strings.Contains(string(raw), `"busy"`) || strings.Contains(string(raw), `"exit":6`) {
+		t.Fatalf("envelope %s err %v", raw, marshalErr)
+	}
+}

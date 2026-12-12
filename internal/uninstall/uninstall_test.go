@@ -467,6 +467,72 @@ func TestUninstallPreservesCustomClientEntries(t *testing.T) {
 	}
 }
 
+func TestUninstallRemovesGrokCLIEnabledEntry(t *testing.T) {
+	env := newUninstallFixture(t, "linux")
+	grok := filepath.Join(env.home, ".grok", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(grok), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	args := `["mcp", "serve", "--global", "--tool-profile", "workflow", "--tool-name-style", "portable"]`
+	header := "[mcp_servers.atlas-tasker]\ncommand = \"" + env.binary + "\"\nargs = " + args + "\n"
+	for _, extra := range []string{
+		"enabled = false\n",
+		"cwd = \"/tmp/custom\"\n",
+		"url = \"https://example.invalid\"\n",
+		"custom = \"user\"\n",
+		"\n[mcp_servers.atlas-tasker.env]\nMODE = \"personal\"\n",
+	} {
+		if err := os.WriteFile(grok, []byte(header+extra), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := PlanUninstall(context.Background(), env.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, action := range plan.Actions {
+			if action.Path == grok {
+				t.Fatalf("planned removal of customized grok entry %q: %+v", extra, action)
+			}
+		}
+		skipped := false
+		for _, note := range plan.Notes {
+			if strings.Contains(note, "MCP entry does not match") {
+				skipped = true
+			}
+		}
+		if !skipped {
+			t.Fatalf("expected skip for %q, notes=%v", extra, plan.Notes)
+		}
+	}
+	managed := "# keep\n[mcp_servers.other]\ncommand = \"/usr/bin/other\"\nargs = [\"serve\"]\n\n" + header + "enabled = true\n"
+	if err := os.WriteFile(grok, []byte(managed), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plan, err := PlanUninstall(context.Background(), env.opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, action := range plan.Actions {
+		if action.Path == grok && action.ConfigFormat == "toml" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("grok enabled=true entry was not planned: %#v notes=%v", plan.Actions, plan.Notes)
+	}
+	if _, err := Apply(context.Background(), env.opts, true); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(grok)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "atlas-tasker") || !strings.Contains(string(raw), "[mcp_servers.other]") || !strings.Contains(string(raw), "# keep") {
+		t.Fatalf("grok config after uninstall: %s", raw)
+	}
+}
+
 func TestGlobalAtlasTaskerKeyIsRemoved(t *testing.T) {
 	env := newUninstallFixture(t, "darwin")
 	global := filepath.Join(env.home, ".cursor", "mcp.json")

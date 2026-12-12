@@ -1,6 +1,7 @@
 package host
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -73,5 +74,43 @@ func TestMergeTOMLPreservesComments(t *testing.T) {
 	}
 	if !strings.Contains(string(removed), "# keep me") {
 		t.Fatal("comment removed with table")
+	}
+}
+
+func TestManagedServerFieldsAllowsGrokEnabledDefault(t *testing.T) {
+	base := "[mcp_servers.atlas-tasker]\ncommand = \"/usr/local/bin/tracker\"\nargs = [\"mcp\", \"serve\", \"--global\", \"--tool-profile\", \"workflow\", \"--tool-name-style\", \"portable\"]\n"
+	grok := []byte(base + "enabled = true\n")
+	entry, parsed, present, usable := InspectTOMLServer(grok, "atlas-tasker")
+	if !parsed || !present || !usable || !ManagedServerFields(entry, true) {
+		t.Fatalf("grok enabled=true should be managed: parsed=%v present=%v usable=%v keys=%v", parsed, present, usable, entry.ForeignKeys())
+	}
+	codex := []byte(base + "required = false\n")
+	entry, _, _, usable = InspectTOMLServer(codex, "atlas-tasker")
+	if !usable || !ManagedServerFields(entry, true) {
+		t.Fatal("codex required=false should stay managed")
+	}
+	both := []byte(base + "required = false\nenabled = true\n")
+	entry, _, _, usable = InspectTOMLServer(both, "atlas-tasker")
+	if !usable || !ManagedServerFields(entry, true) {
+		t.Fatal("required=false with enabled=true should stay managed")
+	}
+	for _, extra := range []string{
+		"enabled = false\n",
+		"cwd = \"/tmp/custom\"\n",
+		"url = \"https://example.invalid\"\n",
+		"custom = \"user\"\n",
+		"\n[mcp_servers.atlas-tasker.env]\nMODE = \"personal\"\n",
+	} {
+		entry, parsed, present, usable = InspectTOMLServer([]byte(base+extra), "atlas-tasker")
+		if !parsed || !present || ManagedServerFields(entry, true) {
+			t.Fatalf("accepted customization %q: parsed=%v present=%v usable=%v keys=%v", extra, parsed, present, usable, entry.ForeignKeys())
+		}
+	}
+	var jsonEntry adapter.StandardServerEntry
+	if err := json.Unmarshal([]byte(`{"type":"stdio","command":"tracker","args":["mcp","serve"],"enabled":true}`), &jsonEntry); err != nil {
+		t.Fatal(err)
+	}
+	if ManagedServerFields(jsonEntry, false) {
+		t.Fatal("json enabled=true must stay unmanaged")
 	}
 }

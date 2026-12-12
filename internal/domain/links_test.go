@@ -1,8 +1,10 @@
 package domain
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
 )
 
@@ -84,6 +86,34 @@ func TestRemoveLinkClearsSymmetry(t *testing.T) {
 	}
 	if len(tickets["APP-1"].Blocks) != 0 || len(tickets["APP-2"].BlockedBy) != 0 {
 		t.Fatalf("expected symmetric links cleared, got %#v %#v", tickets["APP-1"], tickets["APP-2"])
+	}
+}
+
+func TestCycleErrorIsConflictNotBusy(t *testing.T) {
+	for _, kind := range []LinkKind{LinkBlocks, LinkBlockedBy, LinkParent} {
+		tickets := baseTickets()
+		var err error
+		switch kind {
+		case LinkParent:
+			ticket := tickets["APP-2"]
+			ticket.Parent = "APP-1"
+			tickets["APP-2"] = ticket
+			err = ApplyLink(tickets, "APP-1", "APP-2", LinkParent)
+		default:
+			if err = ApplyLink(tickets, "APP-1", "APP-2", kind); err != nil {
+				t.Fatal(err)
+			}
+			err = ApplyLink(tickets, "APP-2", "APP-1", kind)
+		}
+		if apperr.CodeOf(err) != apperr.CodeConflict || apperr.ExitCode(err) != 4 {
+			t.Fatalf("%s cycle code=%s exit=%d err=%v", kind, apperr.CodeOf(err), apperr.ExitCode(err), err)
+		}
+		if apperr.CodeOf(err) == apperr.CodeBusy || strings.Contains(strings.ToLower(err.Error()), "busy") {
+			t.Fatalf("%s cycle classified as busy: %v", kind, err)
+		}
+		if !strings.Contains(err.Error(), "cycle") {
+			t.Fatalf("%s message %q", kind, err.Error())
+		}
 	}
 }
 

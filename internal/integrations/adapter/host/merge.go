@@ -92,17 +92,33 @@ func RemoveJSONServer(existing []byte, name string) ([]byte, error) {
 }
 
 // ManagedServerFields rejects user customizations, even when the argv
-// matches. Codex registrations also write required = false.
+// matches. Two TOML defaults are still Atlas-owned: Codex writes
+// required = false, and the Grok CLI writes enabled = true. enabled = false
+// and every other foreign key (env, cwd, url, unknown keys) stay custom.
 func ManagedServerFields(entry adapter.StandardServerEntry, toml bool) bool {
 	if entry.Type != "" && entry.Type != adapter.RegistrationTransportStdio {
 		return false
 	}
 	for key, value := range entry.Foreign {
-		if !toml || key != "required" || string(value) != "false" {
+		if !managedTOMLDefault(toml, key, value) {
 			return false
 		}
 	}
 	return true
+}
+
+func managedTOMLDefault(toml bool, key string, value json.RawMessage) bool {
+	if !toml {
+		return false
+	}
+	switch key {
+	case "required":
+		return string(value) == "false"
+	case "enabled":
+		return string(value) == "true"
+	default:
+		return false
+	}
 }
 
 // InspectJSONServer follows the same parsed, present, usable convention as InspectTOMLServer.

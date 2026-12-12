@@ -152,6 +152,10 @@ func writeClientRegistration(client AgentClientReport) AgentClientReport {
 	return client
 }
 
+func clientConfigIsTOML(target integrations.Target) bool {
+	return target == integrations.TargetCodex || target == integrations.TargetGrok
+}
+
 // A matching user entry needs no rewrite, including quoted TOML keys and
 // comments. Any other entry at the same name belongs to the user.
 func ensureClientRegistration(client AgentClientReport) error {
@@ -163,8 +167,11 @@ func ensureClientRegistration(client AgentClientReport) error {
 	if err != nil {
 		return err
 	}
+	// Codex and Grok both keep the user entry in TOML. Grok's file is written
+	// by the grok CLI (including enabled = true); this path only recognizes it.
+	tomlConfig := clientConfigIsTOML(client.Target)
 	inspect := host.InspectJSONServer
-	if client.Target == integrations.TargetCodex {
+	if tomlConfig {
 		inspect = host.InspectTOMLServer
 	}
 	check := func(body []byte) (bool, error) {
@@ -175,7 +182,7 @@ func ensureClientRegistration(client AgentClientReport) error {
 		if !present {
 			return false, nil
 		}
-		if !usable || entry.Command != client.Command || !slices.Equal(entry.Args, client.Args) || !host.ManagedServerFields(entry, client.Target == integrations.TargetCodex) {
+		if !usable || entry.Command != client.Command || !slices.Equal(entry.Args, client.Args) || !host.ManagedServerFields(entry, tomlConfig) {
 			return false, fmt.Errorf("existing unmanaged atlas-tasker entry at %s, left unchanged", path)
 		}
 		return true, nil
@@ -394,7 +401,7 @@ func (a *App) inspectUserClient(target integrations.Target, path string, toml bo
 	}
 	entry, parsed, present, usable := inspect(raw, GlobalMCPServerName)
 	gotCmd, gotArgs := entry.Command, entry.Args
-	if target == integrations.TargetCodex || target == integrations.TargetCursor {
+	if toml || target == integrations.TargetCursor {
 		usable = usable && host.ManagedServerFields(entry, toml)
 	}
 	if !parsed {
@@ -470,6 +477,11 @@ func (a *App) inspectProjectGrok(root, workspaceID, executable string) *AgentCli
 		Binding:       string(adapter.WorkspaceBindingVerifiedCwd),
 		Provenance:    AgentProvenanceNative,
 		ServerName:    name,
+	}
+	if !host.ManagedServerFields(entry, true) {
+		client.Status = AgentUnverified
+		client.Detail = "project-scoped Grok entry has user customizations"
+		return &client
 	}
 	if commandMatchesAtlas(entry.Command, executable, a.lookPath()) && slicesEqual(entry.Args, expectedArgs) {
 		client.Status = AgentPendingClientRestart
