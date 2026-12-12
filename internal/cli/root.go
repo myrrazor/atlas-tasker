@@ -151,27 +151,26 @@ func newInitCommand() *cobra.Command {
 		Short: "Initialize tracker workspace",
 		RunE:  runInit,
 	}
-	cmd.Flags().Bool("integrations", false, "After init, open the coding-agent integrations installer")
+	cmd.Flags().Bool("integrations", false, "Choose coding-agent integrations before init (interactive terminal required)")
 	cmd.Flags().Bool("skip-integrations", false, "Skip automatic agent MCP setup (alias of --no-agents)")
 	cmd.Flags().Bool("no-agents", false, "Do not install Atlas-managed agent MCP/worker entries")
 	cmd.Flags().Bool("no-register", false, "Do not add this workspace to the machine registry")
 	cmd.Flags().Bool("no-backup", false, "Do not enable local checkpoints during init")
 	cmd.Flags().Bool("no-open", false, "Do not open Atlas Home after init")
-	cmd.Flags().String("git-mode", "shared", "Ignore rules: shared, private, or unmanaged")
+	cmd.Flags().String("git-mode", "", "Ignore rules: shared, private, or unmanaged (default: existing workspace or machine setting)")
 	addReadOutputFlags(cmd, &outputFlags{})
 	return cmd
 }
 
 func runInit(cmd *cobra.Command, _ []string) error {
+	return initializeWorkspace(cmd, canPromptIntegrations(cmd))
+}
+
+func initializeWorkspace(cmd *cobra.Command, interactive bool) error {
 	root, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	a, err := openApp()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = a.Close() }()
 	skipIntegrations, _ := cmd.Flags().GetBool("skip-integrations")
 	noAgents, _ := cmd.Flags().GetBool("no-agents")
 	noRegister, _ := cmd.Flags().GetBool("no-register")
@@ -179,17 +178,46 @@ func runInit(cmd *cobra.Command, _ []string) error {
 	noOpen, _ := cmd.Flags().GetBool("no-open")
 	gitModeRaw, _ := cmd.Flags().GetString("git-mode")
 	wantIntegrations, _ := cmd.Flags().GetBool("integrations")
-	agents := !skipIntegrations && !noAgents && a.Settings().Agents.AutoInstall
+	if !app.GitMode(gitModeRaw).IsValid() || (gitModeRaw == "" && cmd.Flags().Changed("git-mode")) {
+		return apperr.New(apperr.CodeInvalidInput, "--git-mode must be shared, private, or unmanaged")
+	}
+	var targets []integrations.Target
+	agents := !skipIntegrations && !noAgents
+	if wantIntegrations {
+		if !agents {
+			return apperr.New(apperr.CodeInvalidInput, "--integrations cannot be combined with --no-agents or --skip-integrations")
+		}
+		if !interactive {
+			return apperr.New(apperr.CodeInvalidInput, "tracker init --integrations requires an interactive TTY; use tracker integrations install --targets ... instead")
+		}
+		targets, err = integrations.SelectTargetsInteractively(integrations.SelectOptions{
+			Detections: integrations.Detect(integrations.DetectOptions{Workspace: root}),
+			Stdout:     cmd.OutOrStdout(), Stdin: cmd.InOrStdin(), DefaultToDetected: true,
+		})
+		if err != nil {
+			return apperr.New(apperr.CodeInvalidInput, err.Error())
+		}
+		agents = len(targets) != 0
+		if !agents {
+			fmt.Fprintln(cmd.OutOrStdout(), "skipped integrations")
+		}
+	}
+	a, err := openApp()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = a.Close() }()
 	jsonMode, _ := cmd.Flags().GetBool("json")
 	if !jsonMode {
 		a.SetNotice(cmd.ErrOrStderr())
 	}
-	openHome := !noOpen && !jsonMode && canPromptIntegrations(cmd)
+	openHome := !noOpen && !jsonMode && interactive
 	result, err := a.Init(commandContext(cmd), app.InitOptions{
 		Root:           root,
 		GitMode:        app.GitMode(gitModeRaw),
 		Register:       !noRegister,
 		Agents:         agents,
+		AgentTargets:   targets,
 		Backup:         !noBackup,
 		DefaultProject: a.Settings().DefaultProject,
 		OpenHome:       openHome,
@@ -224,16 +252,7 @@ func runInit(cmd *cobra.Command, _ []string) error {
 	if writeErr := writeCommandOutput(cmd, printResult, md, pretty); writeErr != nil {
 		return writeErr
 	}
-	if err != nil {
-		return err
-	}
-	if wantIntegrations {
-		if !canPromptIntegrations(cmd) {
-			return apperr.New(apperr.CodeInvalidInput, "tracker init --integrations requires an interactive TTY; use tracker integrations install --targets ... instead")
-		}
-		return runIntegrationsInstallWizard(cmd, nil, false, false, true)
-	}
-	return nil
+	return err
 }
 
 func newDoctorCommand() *cobra.Command {
@@ -1044,7 +1063,9 @@ func resolveMutationActor(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return apperr.Wrap(apperr.CodeInvalidInput, err, "resolve mutation actor: %v", err)
 	}
-	return cmd.Flags().Set("actor", string(actor))
+	// Resolve the mutation actor without marking a default as an explicit
+	// override of a saved queue's actor.
+	return cmd.Flags().Lookup("actor").Value.Set(string(actor))
 }
 
 func requireKnownSubcommand(cmd *cobra.Command, args []string) error {
@@ -1205,13 +1226,6 @@ func ticketCreateFromFlags(cmd *cobra.Command, template service.TemplateView, no
 	permissionProfiles, _ := cmd.Flags().GetStringArray("permission-profile")
 	protected, _ := cmd.Flags().GetBool("protected")
 	sensitive, _ := cmd.Flags().GetBool("sensitive")
-	if strings.TrimSpace(typeValue) == "" && template.Type != "" {
-		typeValue = string(template.Type)
-	}
-	ticketType := contracts.TicketType(typeValue)
-	if !ticketType.IsValid() {
-		return contracts.TicketSnapshot{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid ticket type: %s (valid: %s)", typeValue, strings.Join(contracts.ValidTicketTypeValues(), ", ")))
-	}
 	status := contracts.Status(statusValue)
 	if !status.IsValid() {
 		return contracts.TicketSnapshot{}, fmt.Errorf("invalid status: %s (valid: %s)", statusValue, strings.Join(contracts.ValidStatusValues(), ", "))
@@ -1226,7 +1240,7 @@ func ticketCreateFromFlags(cmd *cobra.Command, template service.TemplateView, no
 	ticket := contracts.TicketSnapshot{
 		Project:            project,
 		Title:              title,
-		Type:               ticketType,
+		Type:               contracts.TicketType(typeValue),
 		Status:             status,
 		Priority:           priority,
 		Parent:             parent,
@@ -1242,27 +1256,6 @@ func ticketCreateFromFlags(cmd *cobra.Command, template service.TemplateView, no
 		Sensitive:          sensitive,
 		Template:           strings.TrimSpace(templateName),
 	}
-	if len(ticket.Labels) == 0 && len(template.Labels) > 0 {
-		ticket.Labels = append([]string{}, template.Labels...)
-	}
-	if ticket.Reviewer == "" && template.Reviewer != "" {
-		ticket.Reviewer = template.Reviewer
-	}
-	if strings.TrimSpace(ticket.Description) == "" && strings.TrimSpace(template.Description) != "" {
-		ticket.Description = template.Description
-	}
-	if len(ticket.AcceptanceCriteria) == 0 && len(template.Acceptance) > 0 {
-		ticket.AcceptanceCriteria = append([]string{}, template.Acceptance...)
-	}
-	if !ticket.Policy.HasOverrides() && template.Policy.HasOverrides() {
-		ticket.Policy = template.Policy
-	}
-	if ticket.Blueprint == "" {
-		ticket.Blueprint = template.Blueprint
-	}
-	if ticket.SkillHint == "" {
-		ticket.SkillHint = template.SkillHint
-	}
 	if strings.TrimSpace(assigneeRaw) != "" {
 		ticket.Assignee = contracts.Actor(strings.TrimSpace(assigneeRaw))
 		if !ticket.Assignee.IsValid() {
@@ -1274,6 +1267,10 @@ func ticketCreateFromFlags(cmd *cobra.Command, template service.TemplateView, no
 		if !ticket.Reviewer.IsValid() {
 			return contracts.TicketSnapshot{}, fmt.Errorf("invalid reviewer actor: %s", reviewerRaw)
 		}
+	}
+	template.ApplyDefaults(&ticket)
+	if !ticket.Type.IsValid() {
+		return contracts.TicketSnapshot{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid ticket type: %s (valid: %s)", ticket.Type, strings.Join(contracts.ValidTicketTypeValues(), ", ")))
 	}
 	// The service allocates the real ID while holding its write lock. Validate
 	// the remaining snapshot now with the ID an empty project would receive.
@@ -1997,6 +1994,9 @@ func runDoctorAtRoot(cmd *cobra.Command, ctx context.Context, root string, repai
 			return err
 		}
 	}
+	if err := domain.ValidateRelationships(tickets); err != nil {
+		return apperr.New(apperr.CodeRepairNeeded, fmt.Sprintf("invalid ticket relationship: %v", err))
+	}
 	projectionPath := filepath.Join(storage.TrackerDir(root), "index.sqlite")
 	projection, err := sqlitestore.Open(projectionPath, ticketStore, eventLog)
 	if err != nil {
@@ -2033,20 +2033,8 @@ func runDoctorAtRoot(cmd *cobra.Command, ctx context.Context, root string, repai
 	ticketIssues := 0
 	for _, ticket := range tickets {
 		normalized := contracts.NormalizeTicketSnapshot(ticket)
-		if strings.TrimSpace(normalized.ID) == "" || strings.TrimSpace(normalized.Project) == "" || strings.TrimSpace(normalized.Title) == "" {
-			return fmt.Errorf("invalid ticket snapshot: %s", ticket.ID)
-		}
-		if !normalized.Type.IsValid() || !normalized.Status.IsValid() || !normalized.Priority.IsValid() {
-			return fmt.Errorf("invalid ticket snapshot enums: %s", ticket.ID)
-		}
-		if err := normalized.Policy.Validate(); err != nil {
-			return err
-		}
-		if err := normalized.Lease.Validate(); err != nil {
-			return err
-		}
-		if err := normalized.Progress.Validate(); err != nil {
-			return err
+		if err := normalized.ValidateForCreate(); err != nil {
+			return apperr.Wrap(apperr.CodeRepairNeeded, err, "invalid ticket snapshot %s: %v", ticket.ID, err)
 		}
 		if normalized.Project == "" {
 			ticketIssues++
@@ -2104,6 +2092,35 @@ func runDoctorAtRoot(cmd *cobra.Command, ctx context.Context, root string, repai
 			}); err != nil {
 				return err
 			}
+		}
+	}
+	// Counts can agree even after an older shared event log replaced
+	// history in another project. Compare persisted fields after any repair.
+	// V1 creation events recorded only core fields, not the whole document.
+	legacy := map[string]bool{}
+	for _, event := range events {
+		if event.TicketID != "" {
+			legacy[event.TicketID] = event.SchemaVersion == contracts.SchemaVersionV1
+		}
+	}
+	for _, ticket := range tickets {
+		indexed, err := projection.QueryTicket(ctx, ticket.ID)
+		if err != nil {
+			return apperr.Wrap(apperr.CodeRepairNeeded, err, "cannot read projected ticket %s", ticket.ID)
+		}
+		markdown, err := mdstore.EncodeTicketMarkdown(ticket)
+		if err != nil {
+			return err
+		}
+		replay, err := mdstore.EncodeTicketMarkdown(indexed)
+		if err != nil {
+			return err
+		}
+		if legacy[ticket.ID] && ticket.Title == indexed.Title && ticket.Status == indexed.Status && ticket.Priority == indexed.Priority && ticket.UpdatedAt.Equal(indexed.UpdatedAt) {
+			continue
+		}
+		if markdown != replay {
+			return apperr.New(apperr.CodeRepairNeeded, fmt.Sprintf("ticket %s differs between Markdown and the projected history. Check the ticket and its events before continuing", ticket.ID))
 		}
 	}
 	orchestrationRepairActions := []string{}
@@ -3470,7 +3487,12 @@ func bulkTargetTicketIDs(ctx context.Context, workspace *workspace, cmd *cobra.C
 	targets := append([]string{}, ticketIDs...)
 	source := fmt.Sprintf("%d explicit tickets", len(ticketIDs))
 	if strings.TrimSpace(viewName) != "" {
-		result, err := workspace.queries.RunSavedView(ctx, strings.TrimSpace(viewName), "")
+		var override contracts.Actor
+		if cmd.Flags().Changed("actor") {
+			raw, _ := cmd.Flags().GetString("actor")
+			override = normalizeActor(raw)
+		}
+		result, err := workspace.queries.RunSavedView(ctx, strings.TrimSpace(viewName), override)
 		if err != nil {
 			return nil, "", err
 		}
@@ -3499,8 +3521,8 @@ func savedViewTicketIDs(result service.SavedViewResult) []string {
 		if result.Queue == nil {
 			return ticketIDs
 		}
-		for _, entries := range result.Queue.Categories {
-			for _, entry := range entries {
+		for _, category := range orderedQueueCategoriesSelected(result.View.Queue.Categories) {
+			for _, entry := range result.Queue.Categories[category] {
 				ticketIDs = append(ticketIDs, entry.Ticket.ID)
 			}
 		}
@@ -3515,8 +3537,8 @@ func savedViewTicketIDs(result service.SavedViewResult) []string {
 		if result.Board == nil {
 			return ticketIDs
 		}
-		for _, column := range result.Board.Board.Columns {
-			for _, ticket := range column {
+		for _, status := range contracts.ValidStatusValues() {
+			for _, ticket := range result.Board.Board.Columns[contracts.Status(status)] {
 				ticketIDs = append(ticketIDs, ticket.ID)
 			}
 		}
@@ -4105,6 +4127,7 @@ func saveAgentProfile(cmd *cobra.Command, agentID string, create bool) error {
 	defer workspace.close()
 	ctx := commandContext(cmd)
 	var profile contracts.AgentProfile
+	save := workspace.actions.SaveAgentProfile
 	if !create {
 		existing, err := workspace.queries.Agents.LoadAgent(ctx, agentID)
 		if err != nil {
@@ -4113,6 +4136,8 @@ func saveAgentProfile(cmd *cobra.Command, agentID string, create bool) error {
 		profile = existing
 	} else {
 		profile.AgentID = agentID
+		profile.Enabled = true
+		save = workspace.actions.CreateAgentProfile
 	}
 	profile, err = agentProfileFromFlags(cmd, profile)
 	if err != nil {
@@ -4120,7 +4145,7 @@ func saveAgentProfile(cmd *cobra.Command, agentID string, create bool) error {
 	}
 	actor, _ := cmd.Flags().GetString("actor")
 	reason, _ := cmd.Flags().GetString("reason")
-	saved, err := workspace.actions.SaveAgentProfile(ctx, profile, normalizeActor(actor), reason)
+	saved, err := save(ctx, profile, normalizeActor(actor), reason)
 	if err != nil {
 		return err
 	}

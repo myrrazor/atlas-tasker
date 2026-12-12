@@ -768,3 +768,143 @@ func mustJSON(t *testing.T, value any) []byte {
 	}
 	return raw
 }
+
+func TestStructuredImportPreflightsAllRowsAndLinks(t *testing.T) {
+	tests := []struct{ name, body, issue string }{
+		{"duplicate.csv", "Issue Key,Summary\nXYZ-1,One\n xyz-1 ,Two\n", "rows 2 and 3"},
+		{"missing.csv", "Issue Key,Summary,Blocks\nXYZ-1,One,XYZ-9\n", "XYZ-9"},
+		{"cycle.csv", "Issue Key,Summary,Blocks\nXYZ-1,One,XYZ-2\nXYZ-2,Two,XYZ-1\n", "cycle"},
+		{"bad.csv", "Issue Key,Summary\nXYZ-1,One\nXYZ-2,\n", "row 3"},
+		{"duplicate.json", `[{"number":1,"title":"First"},{"number":1,"title":"Last"}]`, "rows 1 and 2"},
+		{"bad.json", `[{"number":1,"title":"First"},{"title":"Last"}]`, "row 2"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			root, actions, _, projects, tickets, _ := newImportExportHarness(t)
+			ctx := context.Background()
+			source := filepath.Join(root, test.name)
+			if err := os.WriteFile(source, []byte(test.body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			view, err := actions.PreviewImport(ctx, source, "human:owner", "preview")
+			if err != nil || !strings.Contains(strings.Join(view.Job.Errors, " "), test.issue) {
+				t.Fatalf("preview: %v %v", err, view.Job.Errors)
+			}
+			apply, err := actions.ApplyImport(ctx, view.Job.JobID, "human:owner", "apply")
+			if err == nil || apply.Job.PartialApplied {
+				t.Fatalf("partial import: %v %v", apply.Job, err)
+			}
+			if rows, err := tickets.ListTickets(ctx, contracts.TicketListOptions{}); err != nil || len(rows) != 0 {
+				t.Fatalf("unexpected tickets: %v %v", rows, err)
+			}
+			if rows, err := projects.ListProjects(ctx); err != nil || len(rows) != 0 {
+				t.Fatalf("unexpected projects: %v %v", rows, err)
+			}
+		})
+	}
+}
+
+func TestJiraImportLinksBothDirectionsAfterCreation(t *testing.T) {
+	root, actions, queries, _, tickets, _ := newImportExportHarness(t)
+	ctx := context.Background()
+	const source = "Issue Key,Summary,Status,Blocks,Blocked By\nAPP-1,Middle,ready,APP-2,APP-3\nAPP-2,Last,ready,,APP-1\nAPP-3,First,ready,,\n"
+	path := filepath.Join(root, "links.csv")
+	if err := os.WriteFile(path, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := actions.PreviewImport(ctx, path, "human:owner", "preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := actions.ApplyImport(ctx, view.Job.JobID, "human:owner", "apply"); err != nil {
+		t.Fatalf("apply %v: %v", err, view.Job.Errors)
+	}
+	for _, row := range []struct{ id, blocks, blockedBy string }{{"APP-1", "APP-2", "APP-3"}, {"APP-2", "", "APP-1"}, {"APP-3", "APP-1", ""}} {
+		ticket, err := tickets.GetTicket(ctx, row.id)
+		if err != nil || strings.Join(ticket.Blocks, ",") != row.blocks || strings.Join(ticket.BlockedBy, ",") != row.blockedBy {
+			t.Fatalf("wrong dependency: %v %v", ticket, err)
+		}
+	}
+	first, err := tickets.GetTicket(ctx, "APP-3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Status = contracts.StatusDone
+	if _, err := actions.SaveTrackedTicket(ctx, first, "human:owner", "complete prerequisite"); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]contracts.Status{"APP-1": "ready", "APP-2": "blocked"} {
+		detail, err := queries.TicketDetail(ctx, id)
+		if err != nil || detail.BoardStatus != want {
+			t.Fatalf("%s expected %s: %v, %s", id, want, err, detail.BoardStatus)
+		}
+	}
+}
+
+func TestImportRechecksTargetUnderApplyLock(t *testing.T) {
+	ctx := context.Background()
+	root, actions, _, projects, tickets, _ := newImportExportHarness(t)
+	source := filepath.Join(root, "new.csv")
+	if err := os.WriteFile(source, []byte("Issue Key,Summary\nXYZ-1,Do not create\nAPP-1,Late collision\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preview, err := actions.PreviewImport(ctx, source, "human:owner", "preview")
+	if err != nil || len(preview.Job.Errors) > 0 {
+		t.Fatalf("unexpected preview error: %v %v", preview.Job.Errors, err)
+	}
+	seedSyncWorkspace(t, ctx, actions, projects)
+	result, err := actions.ApplyImport(ctx, preview.Job.JobID, "human:owner", "apply")
+	if err == nil || result.Job.PartialApplied || !strings.Contains(strings.Join(result.Job.Errors, " "), "APP-1") {
+		t.Fatalf("late collision: %v %v", result.Job, err)
+	}
+	if _, err := tickets.GetTicket(ctx, "XYZ-1"); err == nil {
+		t.Fatal("created first ticket before checking last row")
+	}
+}
+
+func TestJiraImportRequiresFreshPreviewForLegacyLinks(t *testing.T) {
+	ctx := context.Background()
+	root, actions, _, projects, _, _ := newImportExportHarness(t)
+	source := filepath.Join(root, "old.csv")
+	if err := os.WriteFile(source, []byte("Issue Key,Summary,Blocks\nAPP-1,First,APP-2\nAPP-2,Second,\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := actions.PreviewImport(ctx, source, "human:owner", "preview")
+	if err != nil {
+		t.Fatal(err)
+	}
+	view.Plan.DirectedJiraLinks = false
+	view.Plan.Items[0].BlockedBy, view.Plan.Items[0].Blocks = view.Plan.Items[0].Blocks, nil
+	if err := writeImportPlan(view.Job.ConflictLogPath, view.Plan); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := actions.ApplyImport(ctx, view.Job.JobID, "human:owner", "apply"); err == nil || !strings.Contains(err.Error(), "Preview the CSV again") {
+		t.Fatalf("expected guidance on old plans, got %v", err)
+	}
+	if rows, err := projects.ListProjects(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("unexpected projects: %v %v", rows, err)
+	}
+}
+
+func TestImportPreflightsInvalidExistingLinkEndpoint(t *testing.T) {
+	ctx := context.Background()
+	root, actions, _, projects, tickets, _ := newImportExportHarness(t)
+	seedSyncWorkspace(t, ctx, actions, projects)
+	if err := replaceFrontmatterValue(storage.TicketFile(root, "APP", "APP-1"), "title", `""`); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(root, "links.csv")
+	if err := os.WriteFile(source, []byte("Issue Key,Summary,Blocks\nAPP-2,New ticket,APP-1\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := actions.PreviewImport(ctx, source, "human:owner", "preview")
+	if err != nil || !strings.Contains(strings.Join(view.Job.Errors, " "), "APP-1") {
+		t.Fatalf("missing invalid link target diagnostic: %v %v", view.Job.Errors, err)
+	}
+	if result, err := actions.ApplyImport(ctx, view.Job.JobID, "human:owner", "apply"); err == nil || result.Job.PartialApplied {
+		t.Fatalf("expected rejection before applying: %v %v", result.Job, err)
+	}
+	if _, err := tickets.GetTicket(ctx, "APP-2"); err == nil {
+		t.Fatal("new ticket created before validation")
+	}
+}

@@ -11,11 +11,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	"github.com/myrrazor/atlas-tasker/internal/apperr"
+	"github.com/myrrazor/atlas-tasker/internal/uninstall"
 	"golang.org/x/mod/semver"
 )
 
@@ -79,6 +81,7 @@ type Result struct {
 	AttestationSkipped  bool   `json:"attestation_skipped"`
 	Replaced            bool   `json:"replaced"`
 	Message             string `json:"message"`
+	Warning             string `json:"warning,omitempty"`
 }
 
 type applyMeta struct {
@@ -136,6 +139,7 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 		return result, apperr.New(apperr.CodeInvalidInput, "update requires --yes to replace the binary (or pass --check / --dry-run)")
 	}
 
+	stateDir, receipt := matchingScriptReceipt(opts.ExecutablePath)
 	meta, err := downloadVerifyReplace(ctx, opts, tag, result.Asset)
 	if err != nil {
 		return result, err
@@ -146,7 +150,50 @@ func Run(ctx context.Context, opts Options) (Result, error) {
 	result.Replaced = true
 	result.Status = StatusUpdated
 	result.Message = fmt.Sprintf("updated %s -> %s", opts.CurrentVersion, tag)
+	if stateDir != "" {
+		if err := refreshScriptReceipt(stateDir, receipt, tag); err != nil {
+			result.Warning = fmt.Sprintf("binary updated but install receipt could not be refreshed: %v. Reinstall with the verified installer before uninstalling.", err)
+		}
+	}
 	return result, nil
+}
+
+// Never acquire ownership of an unrecorded binary, another installation, or
+// a user replacement. Only the script installer owns an updatable executable.
+func matchingScriptReceipt(path string) (string, uninstall.Receipt) {
+	state, err := uninstall.StateDir(os.Getenv("HOME"), os.Getenv)
+	if err != nil {
+		return "", uninstall.Receipt{}
+	}
+	receipt, err := uninstall.LoadReceipt(state)
+	if err != nil || receipt.InstallMethod != uninstall.MethodScript || uninstall.ValidateReceiptBinary(receipt) != nil {
+		return "", uninstall.Receipt{}
+	}
+	// The installer may use a symlinked bin directory while os.Executable
+	// returns its resolved path. Distinct hard links are separate installs.
+	if receipt.BinaryPath != path {
+		installed, installErr := filepath.EvalSymlinks(receipt.BinaryPath)
+		running, runErr := filepath.EvalSymlinks(path)
+		if installErr != nil || runErr != nil || installed != running {
+			return "", uninstall.Receipt{}
+		}
+	}
+	return state, receipt
+}
+
+func refreshScriptReceipt(state string, previous uninstall.Receipt, tag string) error {
+	current, err := uninstall.LoadReceipt(state)
+	if err != nil {
+		return err
+	}
+	if current.Digest != previous.Digest {
+		return fmt.Errorf("install receipt changed during update")
+	}
+	next, err := uninstall.NewScriptReceipt(previous.BinaryPath, tag, time.Now())
+	if err != nil {
+		return err
+	}
+	return uninstall.WriteReceipt(state, next)
 }
 
 func normalizeOptions(opts Options) Options {
@@ -275,6 +322,9 @@ func FormatPretty(result Result) string {
 			lines = append(lines, "attestation: verified")
 		} else if result.AttestationSkipped {
 			lines = append(lines, "attestation: skipped")
+		}
+		if result.Warning != "" {
+			lines = append(lines, result.Warning)
 		}
 		return strings.Join(lines, "\n")
 	default:

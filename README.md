@@ -97,7 +97,7 @@ go build -o tracker ./cmd/tracker
 ./tracker version --json
 ```
 
-`tracker init` writes identity, `projects/` and `.tracker/`, local checkpoints, and Atlas-managed entries named **`atlas-tasker`** (`mcp serve --global --tool-profile workflow`) for clients it actually finds. Detected agents are configured without a picker. If no detected client gets an `AGENTS.md`, init writes a generic guide and worker skill so agents such as Meta Muse have local board instructions to read. The init result points to `AGENTS.md`; a host must actually read and follow it for automatic board presentation. `--integrations` (or bare `tracker integrations install`) is the older TTY picker. Opt out with `--no-agents` / `--skip-integrations`, `--no-backup`, `--no-register`, `--no-open`, or `--git-mode private|unmanaged`.
+`tracker init` writes identity, `projects/` and `.tracker/`, local checkpoints, and Atlas-managed entries named **`atlas-tasker`** (`mcp serve --global --tool-profile workflow`) for clients it actually finds. Detected agents are configured without a picker. If no detected client gets an `AGENTS.md`, init writes a generic guide and worker skill so agents such as Meta Muse have local board instructions to read. The init result points to `AGENTS.md`; a host must actually read and follow it for automatic board presentation. To choose clients before setup, run `tracker init --integrations` in an interactive terminal. Choosing none skips client writes. Atlas preserves custom client entries and reports conflicting settings. Opt out with `--no-agents` / `--skip-integrations`, `--no-backup`, `--no-register`, `--no-open`, or `--git-mode private|unmanaged`.
 
 Mutation commands resolve `--actor`, then `TRACKER_ACTOR`, then `actor.default`, and exit 2 before writing if none is set. There is no silent `human:owner` fallback.
 
@@ -163,7 +163,7 @@ Init writes the worker skill **and**, unless `--no-agents`, the `atlas-tasker` M
 
 Team presets (`solo`, `pair`, `swarm`, `crossfire`) still apply with `tracker team apply`. Existing agents are never overwritten. [Team presets](docs/guides/team-presets.md).
 
-`tracker update` replaces the binary only. Re-run `tracker init` (or the documented setup/install) **inside each workspace** to refresh managed skills.
+`tracker update` replaces the binary and refreshes a matching installer receipt so uninstall can recognize the updated file. Re-run `tracker init` (or the documented setup/install) **inside each workspace** to refresh managed skills.
 
 ## Local checkpoints, then an explicit remote
 

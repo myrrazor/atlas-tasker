@@ -209,7 +209,7 @@ func (s *ActionService) previewBulkTicket(ctx context.Context, op BulkOperation,
 		if ticket.Status == op.Status {
 			return fmt.Sprintf("%s is already %s", ticket.ID, ticket.Status), &ticket, nil
 		}
-		if err := domain.ValidateTransition(ticket.Status, op.Status); err != nil {
+		if err := validateTicketMove(ticket, op.Status); err != nil {
 			// already typed: conflict for forbidden edges, invalid_input for bad
 			// statuses — re-wrapping here made bulk exit codes disagree with
 			// single moves (DEC-031)
@@ -257,7 +257,7 @@ func (s *ActionService) previewBulkTicket(ctx context.Context, op BulkOperation,
 		if err != nil {
 			return "", nil, err
 		}
-		if len(policy.AllowedWorkers) > 0 && !actorInList(op.Actor, policy.AllowedWorkers) && op.Actor != contracts.Actor("human:owner") {
+		if !workerAllowedByPolicy(policy, op.Actor) {
 			return "", nil, apperr.New(apperr.CodePermissionDenied, fmt.Sprintf("actor %s is not allowed by effective policy", op.Actor))
 		}
 		if ticket.Status == contracts.StatusInReview && op.Actor != effectiveReviewer(ticket, policy) && op.Actor != contracts.Actor("human:owner") {

@@ -20,14 +20,16 @@ const (
 )
 
 type ScaffoldOptions struct {
-	Now     func() time.Time
-	GitMode GitMode
+	Now            func() time.Time
+	GitMode        GitMode
+	DefaultGitMode GitMode
 }
 
 type ScaffoldResult struct {
 	Kind    string
 	Root    string
 	Created []string
+	GitMode GitMode
 }
 
 func RefuseNestedWorkspaceInit(root string) error {
@@ -60,11 +62,15 @@ func ScaffoldWorkspace(root string, opts ScaffoldOptions) (ScaffoldResult, error
 	if err := RefuseNestedWorkspaceInit(root); err != nil {
 		return ScaffoldResult{}, err
 	}
+	mode, err := resolveInitGitMode(root, opts.GitMode, opts.DefaultGitMode)
+	if err != nil {
+		return ScaffoldResult{}, err
+	}
 	now := opts.Now
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	result := ScaffoldResult{Kind: "workspace_init", Root: root, Created: []string{}}
+	result := ScaffoldResult{Kind: "workspace_init", Root: root, Created: []string{}, GitMode: mode}
 	trackerDir := storage.TrackerDir(root)
 	privateDirs := map[string]struct{}{
 		trackerDir:                            {},
@@ -170,7 +176,6 @@ func ScaffoldWorkspace(root string, opts ScaffoldOptions) (ScaffoldResult, error
 		}
 		result.Created = append(result.Created, relToRoot(root, path))
 	}
-	mode := opts.GitMode.Normalized()
 	if mode != GitModeUnmanaged {
 		if updated, err := applyGitIgnore(root, mode); err != nil {
 			return ScaffoldResult{}, err

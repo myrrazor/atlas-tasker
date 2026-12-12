@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -210,9 +211,18 @@ func (s *ActionService) commitMutation(ctx context.Context, purpose string, cano
 	}
 	if !historicalReplay(ctx) {
 		s.emitAgentWakeups(ctx, event)
+		s.emitReviewWakeups(ctx, event)
 	}
 	if !historicalReplay(ctx) && s.Automation != nil {
-		_, _ = s.Automation.Run(ctx, s, NewQueryService(s.Root, s.Projects, s.Tickets, s.Events, s.Projection, s.Clock), event)
+		// The triggering write has committed. Returning a failure here could
+		// cause callers to retry a successful write and duplicate its effects.
+		if _, err := s.Automation.Run(ctx, s, NewQueryService(s.Root, s.Projects, s.Tickets, s.Events, s.Projection, s.Clock), event); err != nil {
+			warnings := s.Automation.Warnings
+			if warnings == nil {
+				warnings = os.Stderr
+			}
+			fmt.Fprintf(warnings, "[tracker] warning: %s %s saved. Automation failed: %v\n", event.Type, event.TicketID, err)
+		}
 	}
 	if !historicalReplay(ctx) {
 		s.markBackupOutbox(ctx, event)
@@ -291,6 +301,15 @@ func (s *ActionService) UpdateProject(ctx context.Context, project contracts.Pro
 }
 
 func (s *ActionService) SaveAgentProfile(ctx context.Context, profile contracts.AgentProfile, actor contracts.Actor, reason string) (contracts.AgentProfile, error) {
+	return s.saveAgentProfile(ctx, profile, actor, reason, false)
+}
+
+// CreateAgentProfile checks the canonical ID while holding the same lock as the write.
+func (s *ActionService) CreateAgentProfile(ctx context.Context, profile contracts.AgentProfile, actor contracts.Actor, reason string) (contracts.AgentProfile, error) {
+	return s.saveAgentProfile(ctx, profile, actor, reason, true)
+}
+
+func (s *ActionService) saveAgentProfile(ctx context.Context, profile contracts.AgentProfile, actor contracts.Actor, reason string, createOnly bool) (contracts.AgentProfile, error) {
 	return withWriteLock(ctx, s.LockManager, "save agent profile", func(ctx context.Context) (contracts.AgentProfile, error) {
 		if !actor.IsValid() {
 			return contracts.AgentProfile{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid actor: %s", actor))
@@ -299,13 +318,15 @@ func (s *ActionService) SaveAgentProfile(ctx context.Context, profile contracts.
 		existing, err := s.Agents.LoadAgent(ctx, profile.AgentID)
 		eventType := contracts.EventAgentCreated
 		if err == nil {
+			if createOnly {
+				return contracts.AgentProfile{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("agent %s already exists", profile.AgentID))
+			}
 			eventType = contracts.EventAgentUpdated
 			if strings.TrimSpace(profile.DisplayName) == "" {
 				profile.DisplayName = existing.DisplayName
 			}
-		}
-		if !profile.Enabled && eventType == contracts.EventAgentCreated {
-			profile.Enabled = true
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return contracts.AgentProfile{}, err
 		}
 		event, err := s.newEvent(ctx, workspaceProjectKey, s.now(), actor, reason, eventType, "", profile)
 		if err != nil {
@@ -442,6 +463,17 @@ func (s *ActionService) CreateTrackedTicket(ctx context.Context, ticket contract
 		if normalized.SchemaVersion == 0 {
 			normalized.SchemaVersion = contracts.CurrentSchemaVersion
 		}
+		normalized.Parent = strings.TrimSpace(normalized.Parent)
+		if normalized.Parent != "" {
+			mapped, err := s.loadTicketsMap(ctx)
+			if err != nil {
+				return contracts.TicketSnapshot{}, err
+			}
+			mapped[normalized.ID] = normalized
+			if err := domain.ApplyLink(mapped, normalized.ID, normalized.Parent, domain.LinkParent); err != nil {
+				return contracts.TicketSnapshot{}, apperr.New(apperr.CodeInvalidInput, err.Error())
+			}
+		}
 		if normalized.Reviewer == "" {
 			policy, err := resolveEffectivePolicy(ctx, s.Root, s.Projects, s.Tickets, normalized)
 			if err != nil {
@@ -470,12 +502,34 @@ func (s *ActionService) SaveTrackedTicket(ctx context.Context, ticket contracts.
 			return contracts.TicketSnapshot{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid actor: %s", actor))
 		}
 		normalized := contracts.NormalizeTicketSnapshot(ticket)
-		event, err := s.newEvent(ctx, normalized.Project, normalized.UpdatedAt, actor, reason, contracts.EventTicketUpdated, normalized.ID, normalized)
+		if err := normalized.ValidateForCreate(); err != nil {
+			return contracts.TicketSnapshot{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("invalid ticket %s: %v", normalized.ID, err))
+		}
+		before, after, err := s.reviewGateReassignment(ctx, &normalized)
+		if err != nil {
+			return contracts.TicketSnapshot{}, err
+		}
+		var payload any = normalized
+		if after != nil {
+			payload = map[string]any{"ticket": normalized, "gate": *after}
+		}
+		event, err := s.newEvent(ctx, normalized.Project, normalized.UpdatedAt, actor, reason, contracts.EventTicketUpdated, normalized.ID, payload)
 		if err != nil {
 			return contracts.TicketSnapshot{}, err
 		}
 		if err := s.commitMutation(ctx, "save tracked ticket", "ticket_snapshot", event, func(ctx context.Context) error {
-			return s.UpdateTicket(ctx, normalized)
+			if after != nil {
+				if err := s.Gates.SaveGate(ctx, *after); err != nil {
+					return err
+				}
+			}
+			if err := s.UpdateTicket(ctx, normalized); err != nil {
+				if before != nil {
+					return errors.Join(err, s.Gates.SaveGate(ctx, *before))
+				}
+				return err
+			}
+			return nil
 		}); err != nil {
 			return contracts.TicketSnapshot{}, err
 		}
@@ -513,7 +567,9 @@ func (s *ActionService) DeleteTrackedTicket(ctx context.Context, ticketID string
 			return contracts.TicketSnapshot{}, err
 		}
 		now := s.now()
-		ticket.Status = contracts.StatusCanceled
+		if ticket.Status != contracts.StatusDone {
+			ticket.Status = contracts.StatusCanceled
+		}
 		ticket.Archived = true
 		ticket.UpdatedAt = now
 		auditLine := fmt.Sprintf("Archived by %s at %s", actor, now.Format(time.RFC3339))
@@ -596,6 +652,17 @@ func (s *ActionService) CommentTicket(ctx context.Context, ticketID string, body
 	return err
 }
 
+// A link writes both tickets. Catch pre-existing invalid snapshots before
+// the first file is changed, including when a structured import adds links.
+func validateLinkedTickets(mapped map[string]contracts.TicketSnapshot, id, otherID string) error {
+	for _, key := range []string{strings.TrimSpace(id), strings.TrimSpace(otherID)} {
+		if err := mapped[key].ValidateForCreate(); err != nil {
+			return apperr.Wrap(apperr.CodeRepairNeeded, err, "invalid ticket %s: %v", key, err)
+		}
+	}
+	return nil
+}
+
 func (s *ActionService) LinkTickets(ctx context.Context, id string, otherID string, kind domain.LinkKind, actor contracts.Actor, reason string) (contracts.Event, error) {
 	return withWriteLock(ctx, s.LockManager, "link tickets", func(ctx context.Context) (contracts.Event, error) {
 		if !actor.IsValid() {
@@ -608,11 +675,15 @@ func (s *ActionService) LinkTickets(ctx context.Context, id string, otherID stri
 		if err := domain.ApplyLink(mapped, id, otherID, kind); err != nil {
 			return contracts.Event{}, err
 		}
+		if err := validateLinkedTickets(mapped, id, otherID); err != nil {
+			return contracts.Event{}, err
+		}
 		now := s.now()
 		trimmedOther := strings.TrimSpace(otherID)
 		for _, ticketID := range []string{strings.TrimSpace(id), trimmedOther} {
 			ticket := mapped[ticketID]
 			ticket.UpdatedAt = now
+			mapped[ticketID] = ticket
 		}
 		event, err := s.newEvent(ctx, mapped[strings.TrimSpace(id)].Project, now, actor, reason, contracts.EventTicketLinked, strings.TrimSpace(id), map[string]any{
 			"id":           strings.TrimSpace(id),
@@ -650,12 +721,16 @@ func (s *ActionService) UnlinkTickets(ctx context.Context, id string, otherID st
 		if err := domain.RemoveLink(mapped, id, otherID); err != nil {
 			return contracts.Event{}, err
 		}
+		if err := validateLinkedTickets(mapped, id, otherID); err != nil {
+			return contracts.Event{}, err
+		}
 		now := s.now()
 		trimmedID := strings.TrimSpace(id)
 		trimmedOther := strings.TrimSpace(otherID)
 		for _, ticketID := range []string{trimmedID, trimmedOther} {
 			ticket := mapped[ticketID]
 			ticket.UpdatedAt = now
+			mapped[ticketID] = ticket
 		}
 		event, err := s.newEvent(ctx, mapped[trimmedID].Project, now, actor, reason, contracts.EventTicketUnlinked, trimmedID, map[string]any{
 			"id":           trimmedID,
@@ -707,7 +782,7 @@ func (s *ActionService) ClaimTicket(ctx context.Context, ticketID string, actor 
 		if err != nil {
 			return contracts.TicketSnapshot{}, err
 		}
-		if len(policy.AllowedWorkers) > 0 && !actorInList(actor, policy.AllowedWorkers) && actor != contracts.Actor("human:owner") {
+		if !workerAllowedByPolicy(policy, actor) {
 			return contracts.TicketSnapshot{}, apperr.New(apperr.CodePermissionDenied, fmt.Sprintf("actor %s is not allowed by effective policy", actor))
 		}
 
@@ -838,6 +913,9 @@ func (s *ActionService) MoveTicket(ctx context.Context, ticketID string, to cont
 		if to == contracts.StatusDone {
 			return s.CompleteTicket(ctx, ticketID, actor, reason)
 		}
+		if to == contracts.StatusInReview {
+			return s.RequestReview(ctx, ticketID, actor, reason)
+		}
 		if unsafeDependencyProgress(to) {
 			if err := s.requireNoUnresolvedDependencies(ctx, ticket); err != nil {
 				return contracts.TicketSnapshot{}, err
@@ -847,7 +925,7 @@ func (s *ActionService) MoveTicket(ctx context.Context, ticketID string, to cont
 		if err != nil {
 			return contracts.TicketSnapshot{}, err
 		}
-		if err := domain.ValidateTransition(ticket.Status, to); err != nil {
+		if err := validateTicketMove(ticket, to); err != nil {
 			return contracts.TicketSnapshot{}, err
 		}
 		now := s.now()
@@ -856,11 +934,11 @@ func (s *ActionService) MoveTicket(ctx context.Context, ticketID string, to cont
 		ticket.Status = to
 		if to == contracts.StatusInProgress && from == contracts.StatusInReview && priorReviewState == contracts.ReviewStateApproved && policy.CompletionMode != contracts.CompletionModeReviewGate {
 			ticket.ReviewState = contracts.ReviewStateChangesRequested
-		} else if to != contracts.StatusInReview {
+		} else {
 			ticket.ReviewState = contracts.ReviewStateNone
 		}
-		if to == contracts.StatusInReview && priorReviewState == contracts.ReviewStateNone {
-			ticket.ReviewState = contracts.ReviewStatePending
+		if from == contracts.StatusInReview && ticket.Lease.Kind == contracts.LeaseKindReview {
+			ticket.Lease = contracts.LeaseState{}
 		}
 		ticket.UpdatedAt = now
 		payload := map[string]any{"from": from, "to": to, "ticket": ticket}
@@ -1060,13 +1138,19 @@ func (s *ActionService) ApproveTicket(ctx context.Context, ticketID string, acto
 			ticket.Reviewer = reviewer
 		}
 		ticket.UpdatedAt = now
-		if policy.CompletionMode == contracts.CompletionModeReviewGate {
-			ticket.Status = contracts.StatusDone
-			ticket.Lease = contracts.LeaseState{}
-		}
 		gate, hasGate, err := s.decideOpenTicketReviewGateLocked(ctx, &ticket, actor, reason, contracts.GateStateApproved)
 		if err != nil {
 			return contracts.TicketSnapshot{}, err
+		}
+		if ticket.Lease.Kind == contracts.LeaseKindReview {
+			ticket.Lease = contracts.LeaseState{}
+		}
+		if policy.CompletionMode == contracts.CompletionModeReviewGate {
+			if err := requireClosedGates(ticket); err != nil {
+				return contracts.TicketSnapshot{}, err
+			}
+			ticket.Status = contracts.StatusDone
+			ticket.Lease = contracts.LeaseState{}
 		}
 		payload := map[string]any{"ticket": ticket}
 		if overridePayload, err := s.dependencyOverridePayload(ctx, ticket); err != nil {
@@ -1197,8 +1281,8 @@ func (s *ActionService) CompleteTicket(ctx context.Context, ticketID string, act
 				return contracts.TicketSnapshot{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("ticket %s must be approved before completion", ticket.ID))
 			}
 		}
-		if len(ticket.OpenGateIDs) > 0 {
-			return contracts.TicketSnapshot{}, apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s cannot complete while gates are open", ticket.ID))
+		if err := requireClosedGates(ticket); err != nil {
+			return contracts.TicketSnapshot{}, err
 		}
 		actorAgent, _ := actorAgentProfile(ctx, s.Agents, actor)
 		changedFiles, known := permissionChangedFilesForTicket(ctx, s.Runs, s.Changes, s.Root, ticket)

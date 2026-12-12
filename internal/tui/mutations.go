@@ -7,6 +7,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
 	"github.com/myrrazor/atlas-tasker/internal/domain"
 	"github.com/myrrazor/atlas-tasker/internal/service"
@@ -147,7 +148,7 @@ func (m model) runPromptMutation(dialog dialogState) tea.Cmd {
 func (m model) runFormMutation(dialog dialogState) tea.Cmd {
 	values := map[string]string{}
 	for _, field := range dialog.Fields {
-		values[field.Key] = strings.TrimSpace(field.Input.Value())
+		values[field.Key] = strings.TrimSpace(field.value())
 		if field.Required && values[field.Key] == "" {
 			return failMutation(fmt.Errorf("%s is required", strings.ToLower(field.Label)))
 		}
@@ -180,20 +181,36 @@ func (m model) runFormMutation(dialog dialogState) tea.Cmd {
 			return created.ID, nil
 		})
 	case dialogEdit:
+		var changes []formField
+		for _, field := range dialog.Fields {
+			if field.value() != field.Initial {
+				changes = append(changes, field)
+			}
+		}
+		if len(changes) == 0 {
+			return m.refresh()
+		}
 		return m.runMutation(dialog.TicketID, func(ctx context.Context, actor contracts.Actor) (string, error) {
-			ticket, err := m.actions.Tickets.GetTicket(ctx, dialog.TicketID)
-			if err != nil {
-				return "", err
-			}
-			ticket.Title = values["title"]
-			ticket.Summary = values["title"]
-			ticket.Description = values["description"]
-			ticket.UpdatedAt = m.now()
-			_, err = m.actions.SaveTrackedTicket(ctx, ticket, actor, "edited from TUI")
-			if err != nil {
-				return "", err
-			}
-			return ticket.ID, nil
+			updated, err := m.actions.MutateTrackedTicket(ctx, dialog.TicketID, actor, "edited from TUI", "edit ticket", func(ticket *contracts.TicketSnapshot) error {
+				for _, field := range changes {
+					current := ticket.Title
+					if field.Key == "description" {
+						current = ticket.Description
+					}
+					if current != field.Original && current != values[field.Key] {
+						return apperr.New(apperr.CodeConflict, fmt.Sprintf("%s %s changed while editing. Refresh and retry.", ticket.ID, field.Label))
+					}
+					switch field.Key {
+					case "title":
+						ticket.Title = values["title"]
+						ticket.Summary = ticket.Title
+					case "description":
+						ticket.Description = values["description"]
+					}
+				}
+				return nil
+			})
+			return updated.ID, err
 		})
 	default:
 		return failMutation(fmt.Errorf("unsupported form action: %s", dialog.Action))
@@ -340,22 +357,17 @@ func (m model) runBulkSlash(args []string) tea.Cmd {
 func (m model) runBulk(op service.BulkOperation, apply bool) tea.Cmd {
 	return func() tea.Msg {
 		ctx := service.WithEventMetadata(context.Background(), service.EventMetaContext{Surface: contracts.EventSurfaceTUI})
-		actor, err := m.queries.ResolveActor(ctx, m.actor)
-		if err != nil {
-			return bulkMsg{err: err}
-		}
-		op.Actor = actor
-		if len(op.TicketIDs) == 0 {
+		if !apply {
+			actor, err := m.queries.ResolveActor(ctx, m.actor)
+			if err != nil {
+				return bulkMsg{err: err}
+			}
+			op.Actor = actor
 			op.TicketIDs = m.currentBulkTicketIDs()
+			op.BatchID = service.NewOpaqueID()
 		}
-		op.BatchID = service.NewOpaqueID()
-		if apply {
-			op.DryRun = false
-			op.Confirm = true
-		} else {
-			op.DryRun = true
-			op.Confirm = false
-		}
+		op.DryRun = !apply
+		op.Confirm = apply
 		result, err := m.actions.RunBulk(ctx, op)
 		return bulkMsg{result: result, op: op, applied: apply, err: err}
 	}
@@ -549,19 +561,16 @@ func (m model) executeSlash(ctx context.Context, args []string, actor contracts.
 		if len(positionals) != 1 {
 			return "", fmt.Errorf("usage: /ticket edit <ID> [--title <TEXT>] [--description <TEXT>]")
 		}
-		ticket, err := m.actions.Tickets.GetTicket(ctx, positionals[0])
-		if err != nil {
-			return "", err
-		}
-		if title := firstFlag(flags, "title"); title != "" {
-			ticket.Title = title
-			ticket.Summary = title
-		}
-		if flags["description"] != nil {
-			ticket.Description = firstFlag(flags, "description")
-		}
-		ticket.UpdatedAt = m.now()
-		updated, err := m.actions.SaveTrackedTicket(ctx, ticket, actor, reason)
+		updated, err := m.actions.MutateTrackedTicket(ctx, positionals[0], actor, reason, "edit ticket", func(ticket *contracts.TicketSnapshot) error {
+			if title := firstFlag(flags, "title"); title != "" {
+				ticket.Title = title
+				ticket.Summary = title
+			}
+			if flags["description"] != nil {
+				ticket.Description = firstFlag(flags, "description")
+			}
+			return nil
+		})
 		if err != nil {
 			return "", err
 		}

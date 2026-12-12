@@ -1218,3 +1218,27 @@ func sha256Hex(raw []byte) string {
 	sum := sha256.Sum256(raw)
 	return fmt.Sprintf("%x", sum[:])
 }
+
+func TestLongEventMigrationAndSync(t *testing.T) {
+	ctx := context.Background()
+	root, actions, _, projects, _, events := newImportExportHarness(t)
+	seedSyncWorkspace(t, ctx, actions, projects)
+	body := strings.Repeat("build output\n", 5500)
+	if err := actions.CommentTicket(ctx, "APP-1", body, "human:owner", "progress"); err != nil {
+		t.Fatal(err)
+	}
+	if err := restampLegacyEventFiles(root); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := scanEventMigrationStatus(ctx, root, events); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(storage.EventsDir(root), actions.now().Format("2006-01")+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := parseSyncEventFile(raw)
+	if err != nil || len(parsed) != 2 {
+		t.Fatalf("sync read %d events: %v", len(parsed), err)
+	}
+}

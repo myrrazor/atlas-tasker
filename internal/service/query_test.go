@@ -141,8 +141,8 @@ func TestQueryServiceEffectivePolicyAndQueue(t *testing.T) {
 	if err != nil {
 		t.Fatalf("queue: %v", err)
 	}
-	if len(reviewerQueue.Categories[QueueNeedsReview]) != 1 || reviewerQueue.Categories[QueueNeedsReview][0].Ticket.ID != child.ID {
-		t.Fatalf("needs_review mismatch: %#v", reviewerQueue.Categories[QueueNeedsReview])
+	if len(reviewerQueue.Categories[QueueNeedsReview]) != 0 || len(reviewerQueue.Categories[QueueAwaitingOwner]) != 0 {
+		t.Fatalf("already approved work returned to reviewer: %#v", reviewerQueue.Categories)
 	}
 	ownerQueue, err := queries.Queue(ctx, contracts.Actor("human:owner"))
 	if err != nil {

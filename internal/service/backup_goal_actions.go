@@ -143,9 +143,20 @@ func (s *ActionService) CreateBackup(ctx context.Context, scopeRaw string, actor
 		if len(files) == 0 {
 			return BackupDetailView{}, apperr.New(apperr.CodeInvalidInput, "backup scope has no Atlas-owned files")
 		}
+		source := s.Root
+		if scopeKind == contracts.BackupScopeProject {
+			source, err = os.MkdirTemp("", "atlas-project-backup-*")
+			if err != nil {
+				return BackupDetailView{}, err
+			}
+			defer os.RemoveAll(source)
+			if err := stageProjectBackup(s.Root, source, scopeID, files); err != nil {
+				return BackupDetailView{}, err
+			}
+		}
 		backupID := "backup-" + NewOpaqueID()
 		now := s.now()
-		manifest, err := buildBundleManifest(s.Root, backupID, backupScopeString(scopeKind, scopeID), now, files)
+		manifest, err := buildBundleManifest(source, backupID, backupScopeString(scopeKind, scopeID), now, files)
 		if err != nil {
 			return BackupDetailView{}, err
 		}
@@ -179,7 +190,7 @@ func (s *ActionService) CreateBackup(ctx context.Context, scopeRaw string, actor
 			if err := os.WriteFile(backupManifestPath(s.Root, backupID), manifestRaw, 0o644); err != nil {
 				return fmt.Errorf("write backup manifest: %w", err)
 			}
-			if err := writeBundleArchive(s.Root, backupArchivePath(s.Root, backupID), manifestRaw, files); err != nil {
+			if err := writeBundleArchive(source, backupArchivePath(s.Root, backupID), manifestRaw, files); err != nil {
 				return err
 			}
 			return s.Backups.SaveBackupSnapshot(ctx, snapshot)
@@ -290,7 +301,14 @@ func (s *ActionService) CreateRestorePlan(ctx context.Context, ref string, actor
 	if snapshot != nil {
 		backupID = snapshot.BackupID
 	}
-	plan, err := s.buildRestorePlan(ctx, backupID, manifest, actor)
+	var files map[string][]byte
+	if manifest.Scope != "workspace" {
+		files, err = readBundleArchive(archivePath)
+		if err != nil {
+			return RestorePlanDetailView{}, err
+		}
+	}
+	plan, err := s.buildRestorePlan(ctx, backupID, manifest, files, actor)
 	if err != nil {
 		return RestorePlanDetailView{}, err
 	}
@@ -366,7 +384,11 @@ func (s *ActionService) applyRestorePlan(ctx context.Context, ref string, artifa
 		} else if stored.BackupID != backupID {
 			return RestoreApplyResultView{}, apperr.New(apperr.CodeConflict, "restore plan is not bound to this backup")
 		}
-		plan, err := s.buildRestorePlan(ctx, backupID, manifest, actor)
+		files, err := readBundleArchive(archivePath)
+		if err != nil {
+			return RestoreApplyResultView{}, err
+		}
+		plan, err := s.buildRestorePlan(ctx, backupID, manifest, files, actor)
 		if err != nil {
 			return RestoreApplyResultView{}, err
 		}
@@ -401,10 +423,6 @@ func (s *ActionService) applyRestorePlan(ctx context.Context, ref string, artifa
 		if err != nil {
 			return RestoreApplyResultView{}, err
 		}
-		files, err := readBundleArchive(archivePath)
-		if err != nil {
-			return RestoreApplyResultView{}, err
-		}
 		applied := 0
 		skipped := 0
 		event, err := s.newEvent(ctx, workspaceProjectKey, s.now(), actor, reason, contracts.EventBackupRestored, "", plan)
@@ -427,7 +445,7 @@ func (s *ActionService) applyRestorePlan(ctx context.Context, ref string, artifa
 				if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 					return err
 				}
-				if err := os.WriteFile(target, raw, 0o644); err != nil {
+				if err := writeFileAtomically(target, raw); err != nil {
 					return err
 				}
 				applied++
@@ -435,6 +453,13 @@ func (s *ActionService) applyRestorePlan(ctx context.Context, ref string, artifa
 			return nil
 		}); err != nil {
 			return RestoreApplyResultView{}, err
+		}
+		// A log replacement may have the same line count as the previous
+		// history. Incremental application of backup.restored cannot replay it.
+		if s.Projection != nil {
+			if err := s.Projection.Rebuild(context.WithoutCancel(ctx), ""); err != nil {
+				return RestoreApplyResultView{}, apperr.Wrap(apperr.CodeRepairNeeded, err, "backup restored but projection rebuild failed")
+			}
 		}
 		if err := s.recordGovernanceOverrideIfApplied(ctx, governanceInput, governanceExplanation); err != nil {
 			return RestoreApplyResultView{}, err
@@ -708,6 +733,10 @@ func (s *ActionService) verifyBackupIntegrity(ctx context.Context, ref string) (
 	}
 	view := BackupIntegrityView{BackupID: manifest.BundleID, ArchivePath: archivePath, ManifestSHA256: manifestSHA, ExpectedManifestHash: expected, FileCount: len(manifest.Files), Verified: true, GeneratedAt: s.now()}
 	if snapshot != nil {
+		if manifest.Scope != backupScopeString(snapshot.ScopeKind, snapshot.ScopeID) {
+			view.Verified = false
+			view.Errors = append(view.Errors, "backup_scope_mismatch")
+		}
 		view.BackupID = snapshot.BackupID
 		view.ManifestPath = backupManifestPath(s.Root, snapshot.BackupID)
 	}
@@ -830,13 +859,24 @@ func (s *ActionService) latestRestorePlanForBackup(ctx context.Context, backupID
 	return latest, nil
 }
 
-func (s *ActionService) buildRestorePlan(ctx context.Context, backupID string, manifest bundleManifest, actor contracts.Actor) (contracts.RestorePlan, error) {
+func (s *ActionService) buildRestorePlan(ctx context.Context, backupID string, manifest bundleManifest, files map[string][]byte, actor contracts.Actor) (contracts.RestorePlan, error) {
+	project, scoped := strings.CutPrefix(manifest.Scope, "project:")
+	if scoped && contracts.IsValidProjectKey(project) {
+		if err := s.mergeProjectHistory(ctx, project, &manifest, files); err != nil {
+			return contracts.RestorePlan{}, err
+		}
+	} else if manifest.Scope != "workspace" {
+		return contracts.RestorePlan{}, apperr.New(apperr.CodeConflict, "unknown backup scope")
+	}
 	items := make([]contracts.RestorePlanItem, 0, len(manifest.Files))
 	for _, file := range manifest.Files {
 		item := contracts.RestorePlanItem{Path: file.Path, Action: contracts.RestorePlanCreate}
 		if err := item.Validate(); err != nil {
 			item.Action = contracts.RestorePlanBlock
 			item.ReasonCodes = []string{"unsafe_restore_path"}
+		} else if scoped && !projectBackupPath(file.Path, project) {
+			item.Action = contracts.RestorePlanSkip
+			item.ReasonCodes = []string{"outside_project_scope"}
 		} else if _, err := os.Stat(filepath.Join(s.Root, filepath.FromSlash(file.Path))); err == nil {
 			current, hashErr := fileSHA256(filepath.Join(s.Root, filepath.FromSlash(file.Path)))
 			if hashErr != nil {
@@ -851,6 +891,9 @@ func (s *ActionService) buildRestorePlan(ctx context.Context, backupID string, m
 			}
 		} else if !os.IsNotExist(err) {
 			return contracts.RestorePlan{}, err
+		}
+		if scoped && strings.HasPrefix(item.Path, ".tracker/events/") {
+			item.ReasonCodes = append(item.ReasonCodes, "project_event_merge:"+project)
 		}
 		items = append(items, item)
 	}
@@ -902,7 +945,7 @@ func (s *ActionService) backupFilesForScope(ctx context.Context, kind contracts.
 	}
 	out := make([]string, 0, len(files))
 	for _, rel := range files {
-		if auditFileRelevantToScope(rel, auditScope{Kind: contracts.AuditScopeProject, ID: id, Project: id}, ids) || strings.HasPrefix(rel, ".tracker/audit/") {
+		if projectBackupPath(rel, id) && (strings.HasPrefix(rel, ".tracker/events/") || auditPathReferencesAnyID(rel, ids)) {
 			out = append(out, rel)
 		}
 	}

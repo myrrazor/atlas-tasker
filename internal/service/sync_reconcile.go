@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -482,16 +481,18 @@ func writeCanonicalSyncFile(path string, raw []byte) error {
 
 func parseSyncEventFile(raw []byte) (map[string]contracts.Event, error) {
 	items := map[string]contracts.Event{}
-	scanner := bufio.NewScanner(bytes.NewReader(raw))
 	line := 0
-	for scanner.Scan() {
+	for record, err := range storage.EventLines(bytes.NewReader(raw)) {
+		if err != nil {
+			return nil, fmt.Errorf("scan sync event file: %w", err)
+		}
 		line++
-		text := strings.TrimSpace(scanner.Text())
-		if text == "" {
+		text := bytes.TrimSpace(record)
+		if len(text) == 0 {
 			continue
 		}
 		var event contracts.Event
-		if err := json.Unmarshal([]byte(text), &event); err != nil {
+		if err := json.Unmarshal(text, &event); err != nil {
 			return nil, fmt.Errorf("decode sync event line %d: %w", line, err)
 		}
 		event = contracts.NormalizeEvent(event)
@@ -503,9 +504,6 @@ func parseSyncEventFile(raw []byte) (map[string]contracts.Event, error) {
 			return nil, apperr.New(apperr.CodeConflict, fmt.Sprintf("uid_collision: %s", event.EventUID))
 		}
 		items[event.EventUID] = event
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan sync event file: %w", err)
 	}
 	return items, nil
 }

@@ -792,7 +792,11 @@ func (s *Store) applyEvent(ctx context.Context, event contracts.Event) error {
 	if err := s.insertEventOnly(ctx, event); err != nil {
 		return err
 	}
-	for _, ticket := range extractTicketSnapshots(event.Payload) {
+	tickets, err := extractTicketSnapshots(event)
+	if err != nil {
+		return err
+	}
+	for _, ticket := range tickets {
 		if err := s.upsertTicket(ctx, ticket); err != nil {
 			return err
 		}
@@ -995,7 +999,11 @@ func (s *Store) rebuildInPlace(ctx context.Context, project string) ([]storage.D
 		if err := s.insertEventOnly(ctx, event); err != nil {
 			return nil, err
 		}
-		for _, ticket := range extractTicketSnapshots(event.Payload) {
+		tickets, err := extractTicketSnapshots(event)
+		if err != nil {
+			return nil, err
+		}
+		for _, ticket := range tickets {
 			if err := s.upsertTicket(ctx, ticket); err != nil {
 				return nil, err
 			}
@@ -1049,6 +1057,9 @@ func (s *Store) rebuildInPlace(ctx context.Context, project string) ([]storage.D
 		return nil, fmt.Errorf("load tickets from source: %w", err)
 	}
 	for _, ticket := range tickets {
+		if err := ticket.ValidateForCreate(); err != nil {
+			return nil, apperr.Wrap(apperr.CodeRepairNeeded, err, "invalid ticket snapshot %s: %v", ticket.ID, err)
+		}
 		if err := s.insertTicketIfMissing(ctx, ticket); err != nil {
 			return nil, err
 		}
@@ -1263,8 +1274,8 @@ func (s *Store) QuerySearch(ctx context.Context, query contracts.SearchQuery) ([
 			base += ` AND assignee = ?`
 			args = append(args, term.Value)
 		case contracts.SearchTermLabel:
-			base += ` AND labels_json LIKE ?`
-			args = append(args, "%\""+term.Value+"\"%")
+			base += ` AND EXISTS (SELECT 1 FROM json_each(tickets.labels_json) WHERE value = ?)`
+			args = append(args, term.Value)
 		case contracts.SearchTermTextLike:
 			base += ` AND (LOWER(COALESCE(id,'') || ' ' || COALESCE(title,'') || ' ' || COALESCE(summary,'') || ' ' || COALESCE(description,'') || ' ' || COALESCE(notes,'')) LIKE ? OR UPPER(id) = UPPER(?))`
 			args = append(args, "%"+strings.ToLower(term.Value)+"%", term.Value)
@@ -2181,44 +2192,44 @@ func marshalTicketJSON(ticket contracts.TicketSnapshot) (labelsJSON string, bloc
 	return string(labelsRaw), string(blockedByRaw), string(blocksRaw), string(acceptanceRaw), string(policyRaw), string(progressRaw), string(requiredCapabilitiesRaw), string(openGateIDsRaw), string(changeIDsRaw), string(changeReadyReasonsRaw), string(permissionProfilesRaw), string(scheduleRaw), nil
 }
 
-func extractTicketSnapshots(payload any) []contracts.TicketSnapshot {
-	if payload == nil {
-		return nil
+func extractTicketSnapshots(event contracts.Event) ([]contracts.TicketSnapshot, error) {
+	if event.Payload == nil {
+		return nil, nil
 	}
-	raw, err := json.Marshal(payload)
+	raw, err := json.Marshal(event.Payload)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-
-	result := make([]contracts.TicketSnapshot, 0, 2)
-	seen := map[string]struct{}{}
-	appendTicket := func(ticket contracts.TicketSnapshot) {
-		ticket = contracts.NormalizeTicketSnapshot(ticket)
-		if ticket.ValidateForCreate() != nil {
-			return
-		}
-		if _, ok := seen[ticket.ID]; ok {
-			return
-		}
-		seen[ticket.ID] = struct{}{}
-		result = append(result, ticket)
-	}
-
 	var wrapped struct {
 		Ticket      contracts.TicketSnapshot `json:"ticket"`
 		OtherTicket contracts.TicketSnapshot `json:"other_ticket"`
 	}
+	var candidates []contracts.TicketSnapshot
 	if err := json.Unmarshal(raw, &wrapped); err == nil {
-		appendTicket(wrapped.Ticket)
-		appendTicket(wrapped.OtherTicket)
+		candidates = append(candidates, wrapped.Ticket, wrapped.OtherTicket)
 	}
-
-	var ticket contracts.TicketSnapshot
-	if err := json.Unmarshal(raw, &ticket); err == nil {
-		appendTicket(ticket)
+	var direct contracts.TicketSnapshot
+	if err := json.Unmarshal(raw, &direct); err == nil {
+		candidates = append(candidates, direct)
 	}
-
-	return result
+	result := make([]contracts.TicketSnapshot, 0, 2)
+	seen := map[string]bool{}
+	for _, ticket := range candidates {
+		if ticket.ID == "" || seen[ticket.ID] {
+			continue
+		}
+		if err := ticket.ValidateForCreate(); err != nil {
+			// Other event kinds can have an id, and legacy records can
+			// contain partial data. Only reject identifiable full snapshots.
+			if ticket.SchemaVersion == contracts.CurrentSchemaVersion && ticket.Project != "" && contracts.IsValidTicketID(ticket.ID) {
+				return nil, apperr.Wrap(apperr.CodeRepairNeeded, err, "invalid ticket snapshot %s in %s event %d: %v", ticket.ID, event.Project, event.EventID, err)
+			}
+			continue
+		}
+		seen[ticket.ID] = true
+		result = append(result, contracts.NormalizeTicketSnapshot(ticket))
+	}
+	return result, nil
 }
 
 func extractAgentProfiles(payload any) []contracts.AgentProfile {

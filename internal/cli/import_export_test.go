@@ -114,7 +114,7 @@ func TestImportCommandsPreviewApplyListAndView(t *testing.T) {
 
 	must("init")
 	csvPath := filepath.Join(".", "jira-import.csv")
-	csv := "Project Key,Project Name,Issue Key,Summary,Issue Type,Status,Priority,Parent,Blocks\nIMP,Imported Project,IMP-1,Imported epic,epic,backlog,high,,\nIMP,Imported Project,IMP-2,Imported task,task,ready,medium,IMP-1,IMP-1\n"
+	csv := "Project Key,Project Name,Issue Key,Summary,Issue Type,Status,Priority,Parent,Blocked By\nIMP,Imported Project,IMP-1,Imported epic,epic,backlog,high,,\nIMP,Imported Project,IMP-2,Imported task,task,ready,medium,IMP-1,IMP-1\n"
 	if err := os.WriteFile(csvPath, []byte(csv), 0o644); err != nil {
 		t.Fatalf("write jira csv: %v", err)
 	}

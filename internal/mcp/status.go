@@ -110,12 +110,14 @@ func statusTool(tc ToolContext, args map[string]any) (any, error) {
 		keys = append(keys, item.Key)
 	}
 	if project != "" {
-		if _, known, ok := resolveNamedProject(projects, project); !ok {
+		ref, known, ok := resolveNamedProject(projects, project)
+		if !ok {
 			payload.UnknownProject = true
 			payload.Disambiguation = known
 			payload.Markdown = statusDisambiguationMarkdown(project, known)
 			return payload, nil
 		}
+		project, payload.Project = ref.Key, ref.Key
 	} else if scope == "project" {
 		payload.UnknownProject = true
 		payload.Disambiguation = keys
@@ -283,15 +285,13 @@ func recentChanges(tc ToolContext, project string, limit int) ([]statusChange, e
 	if limit <= 0 {
 		limit = 8
 	}
-	events, err := tc.Server.Workspace.Queries.RecentEvents(tc.Context, limit)
+	events, err := tc.Server.Workspace.Queries.TicketActivity(tc.Context, project)
 	if err != nil {
 		return nil, err
 	}
+	events = events[:min(len(events), limit)]
 	out := make([]statusChange, 0, len(events))
 	for _, event := range events {
-		if project != "" && event.Project != project {
-			continue
-		}
 		out = append(out, statusChange{
 			TicketID:  event.TicketID,
 			Project:   event.Project,

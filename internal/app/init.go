@@ -34,7 +34,6 @@ func IsPartial(err error) bool {
 }
 
 func (a *App) Init(ctx context.Context, opts InitOptions) (InitResult, error) {
-	opts.applyDefaults()
 	if strings.TrimSpace(opts.Root) == "" {
 		return InitResult{}, apperr.New(apperr.CodeInvalidInput, "init root is required")
 	}
@@ -57,7 +56,7 @@ func (a *App) Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 	settings := a.snapshotSettings()
 
 	a.noticef("scaffolding workspace…")
-	scaffold, err := ScaffoldWorkspace(root, ScaffoldOptions{Now: a.opts.Now, GitMode: opts.GitMode})
+	scaffold, err := ScaffoldWorkspace(root, ScaffoldOptions{Now: a.opts.Now, GitMode: opts.GitMode, DefaultGitMode: settings.GitMode})
 	if err != nil {
 		return InitResult{}, err
 	}
@@ -70,7 +69,7 @@ func (a *App) Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		Workspace:   root,
 		WorkspaceID: id,
 		Created:     scaffold.Created,
-		GitMode:     string(opts.GitMode.Normalized()),
+		GitMode:     string(scaffold.GitMode),
 		Already:     len(scaffold.Created) == 0,
 		Steps: []InitStep{
 			{Name: "scaffold", Status: InitStepDone},
@@ -107,7 +106,7 @@ func (a *App) Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		result.Steps = append(result.Steps, InitStep{Name: "default_project", Status: InitStepSkipped})
 	}
 
-	if opts.Register && settings.AutoRegister {
+	if opts.Register && (settings.AutoRegister || opts.ExplicitRegistration) {
 		rec, err := a.register(ctx, RegisterOptions{Root: root, DisplayName: filepath.Base(root)}, true)
 		if err != nil {
 			result.Steps = append(result.Steps, InitStep{Name: "register", Status: InitStepFailed, Detail: err.Error()})
@@ -127,14 +126,14 @@ func (a *App) Init(ctx context.Context, opts InitOptions) (InitResult, error) {
 		result.Steps = append(result.Steps, InitStep{Name: "backup", Status: InitStepSkipped, Detail: result.Backup.Detail})
 	}
 
-	if opts.Agents && settings.Agents.AutoInstall && opts.WriteClientCfg {
+	if opts.Agents && (settings.Agents.AutoInstall || len(opts.AgentTargets) > 0) && opts.WriteClientCfg {
 		// openclaw `mcp add` probes `tracker mcp serve --global`, and that
 		// probe waits on this same lock. Release it before registration or
 		// the client sits until the timeout kills it.
 		_ = release()
 		release = nil
 		a.noticef("registering agents…")
-		result.Agents = a.setupAgents(ctx, ws)
+		result.Agents = a.setupAgents(ctx, ws, opts.AgentTargets)
 		result.Steps = append(result.Steps, agentStep(result.Agents))
 	} else if opts.Agents && settings.Agents.AutoInstall && !opts.WriteClientCfg {
 		result.Agents = AgentSetupReport{Attempted: false, Notes: []string{"client config writes disabled by caller"}}
@@ -543,6 +542,7 @@ func summarizeInit(result InitResult) string {
 		if line := agentOutcome(result.Agents); line != "" {
 			parts = append(parts, line)
 		}
+		parts = append(parts, result.Agents.Notes...)
 		if info, err := os.Stat(filepath.Join(result.Workspace, "AGENTS.md")); err == nil && info.Mode().IsRegular() {
 			parts = append(parts, "read AGENTS.md for board display in chat")
 		}

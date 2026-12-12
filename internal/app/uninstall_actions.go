@@ -24,6 +24,9 @@ func (a *App) recordHomeServiceUninstallAction(spec ServiceUnit) error {
 func (a *App) recordUninstallClientActions(command string, args []string, clients []AgentClientReport) error {
 	var actions []uninstall.ManifestAction
 	for _, client := range clients {
+		if client.Status != AgentWritten && client.Status != AgentPendingClientRestart {
+			continue
+		}
 		path := strings.TrimSpace(client.ConfigPath)
 		if path == "" {
 			continue

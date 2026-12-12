@@ -193,6 +193,9 @@ func formatImportJobDetail(view service.ImportJobDetailView) string {
 		fmt.Sprintf("path=%s", view.Plan.SourcePath),
 		fmt.Sprintf("items=%d", len(view.Plan.Items)),
 	}
+	if len(view.Plan.Warnings) > 0 {
+		lines = append(lines, "warnings="+strings.Join(view.Plan.Warnings, ","))
+	}
 	if len(view.Plan.Conflicts) > 0 {
 		lines = append(lines, "conflicts="+strings.Join(view.Plan.Conflicts, ","))
 	}

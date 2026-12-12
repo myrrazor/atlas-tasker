@@ -1,4 +1,4 @@
-package markdown
+package markdown_test
 
 import (
 	"context"
@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
+	"github.com/myrrazor/atlas-tasker/internal/storage/markdown"
 	"github.com/myrrazor/atlas-tasker/internal/testutil"
 )
 
@@ -17,8 +18,8 @@ func TestStoresLoadV1FixtureWithDefaults(t *testing.T) {
 		t.Fatalf("copy fixture: %v", err)
 	}
 
-	projectStore := ProjectStore{RootDir: root}
-	ticketStore := TicketStore{RootDir: root}
+	projectStore := markdown.ProjectStore{RootDir: root}
+	ticketStore := markdown.TicketStore{RootDir: root}
 
 	project, err := projectStore.GetProject(context.Background(), "APP")
 	if err != nil {

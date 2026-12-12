@@ -120,13 +120,3 @@ func activeRunCountsByAgent(runs []contracts.RunSnapshot) map[string]int {
 	}
 	return counts
 }
-
-func activeRunCountForTicket(runs []contracts.RunSnapshot) int {
-	count := 0
-	for _, run := range runs {
-		if runIsActive(run.Status) {
-			count++
-		}
-	}
-	return count
-}

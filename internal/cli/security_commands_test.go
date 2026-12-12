@@ -193,9 +193,9 @@ func TestV17GovernanceCLIAndProtectedCompletion(t *testing.T) {
 	must("ticket", "create", "--project", "APP", "--title", "Governed", "--type", "task", "--actor", "human:owner")
 	must("ticket", "move", "APP-1", "ready", "--actor", "human:owner")
 	must("ticket", "move", "APP-1", "in_progress", "--actor", "human:owner")
-	must("ticket", "move", "APP-1", "in_review", "--actor", "human:owner")
-	must("ticket", "approve", "APP-1", "--actor", "human:owner")
 
+	// Open mode permits completion from in_progress, so a missing approval
+	// here tests the governance quorum independently of review validation.
 	createdRaw := must(
 		"governance", "pack", "create", "Release quorum",
 		"--scope", "project:APP",
@@ -247,12 +247,13 @@ func TestV17GovernanceCLIAndProtectedCompletion(t *testing.T) {
 	}
 
 	blockedRaw := must("governance", "simulate", "ticket_complete", "--ticket", "APP-1", "--actor", "human:owner", "--json")
-	var blocked struct {
+	type simulation struct {
 		Explanation struct {
 			Allowed     bool     `json:"allowed"`
 			ReasonCodes []string `json:"reason_codes"`
 		} `json:"explanation"`
 	}
+	var blocked, allowed, approved simulation
 	if err := json.Unmarshal([]byte(blockedRaw), &blocked); err != nil {
 		t.Fatalf("parse governance simulate: %v\n%s", err, blockedRaw)
 	}
@@ -260,12 +261,22 @@ func TestV17GovernanceCLIAndProtectedCompletion(t *testing.T) {
 		t.Fatalf("missing approval should block simulated completion: %#v", blocked.Explanation)
 	}
 	allowedRaw := must("governance", "simulate", "ticket_complete", "--ticket", "APP-1", "--actor", "human:owner", "--approval-actor", "human:owner", "--json")
-	if !strings.Contains(allowedRaw, `"allowed": true`) && !strings.Contains(allowedRaw, `"allowed":true`) {
-		t.Fatalf("approval actor should allow simulation:\n%s", allowedRaw)
+	if err := json.Unmarshal([]byte(allowedRaw), &allowed); err != nil || !allowed.Explanation.Allowed {
+		t.Fatalf("approval actor should allow simulation: %v\n%s", err, allowedRaw)
 	}
 	if out, err := runCLI(t, "ticket", "complete", "APP-1", "--actor", "human:owner", "--reason", "ship"); err == nil || !strings.Contains(out+err.Error(), "quorum_unsatisfied") {
 		t.Fatalf("protected ticket complete should enforce governance, err=%v out=%s", err, out)
 	}
+
+	// Simulation didn't persist an approval. A real review gate decision
+	// must now satisfy the same quorum for both simulation and completion.
+	must("ticket", "move", "APP-1", "in_review", "--actor", "human:owner", "--reason", "request review")
+	must("ticket", "approve", "APP-1", "--actor", "human:owner", "--reason", "review passed")
+	approvedRaw := must("governance", "simulate", "ticket_complete", "--ticket", "APP-1", "--actor", "human:owner", "--json")
+	if err := json.Unmarshal([]byte(approvedRaw), &approved); err != nil || !approved.Explanation.Allowed {
+		t.Fatalf("recorded approval should satisfy quorum: %v\n%s", err, approvedRaw)
+	}
+	must("ticket", "complete", "APP-1", "--actor", "human:owner", "--reason", "ship after approval")
 }
 
 func TestV17GovernanceOwnerOverrideIsEvented(t *testing.T) {

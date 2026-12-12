@@ -88,7 +88,29 @@ the number of unread cards after this page. `total` includes the whole column an
 `shown` on compact columns counts only this page, so a final page can still show fewer
 cards than the column total.
 
-`atlas.board` and `atlas.status` accept optional `format`:
+For project and workspace summaries, `atlas.status` accepts `limit` per column and
+`cursor_by_status`. Pass back the map in `pagination.board.next_cursor_by_status`. Counts
+describe the full columns, while cards and status lists show the current page. Project keys for
+status, context, activity and board reads are case-insensitive.
+
+`atlas.activity` pages ticket events newest first. An optional `project` narrows the feed before
+paging. `atlas.attention` scopes its results to the explicit or inferred workspace and includes
+all visible registered workspaces when unbound. Both tools support `limit` and `cursor`.
+`atlas.search` accepts CLI-style ticket IDs, bare text and structured terms. Malformed queries
+return `invalid_input`.
+
+If `atlas.ticket.view` or `atlas.ticket.inspect` exceeds the byte limit, Atlas first omits history
+and its comment copies. Read `history_total` and use `atlas.ticket.history` with the same
+`ticket_id`. Event pages shrink to fit, with `next_cursor` advancing past just the returned events.
+An individual oversized event may appear without its payload and with a hint explaining the omission.
+
+`atlas.ticket.bulk` returns `summary.total`, `summary.succeeded`, `summary.failed` and
+`summary.skipped`. When snapshots exceed the byte limit, `truncated` is true and `results` lists
+only failures with ticket IDs and error codes. Error text is included when it fits. Check
+`dry_run` on this compact receipt and retry only failed IDs after correcting the cause.
+A batch too large to guarantee the receipt is rejected before any changes.
+
+`atlas.board` and `atlas.status` accept an optional `format` argument.
 
 ```json
 {
@@ -171,9 +193,12 @@ Every MCP input schema is closed with `additionalProperties: false`. Unknown arg
 the schema expects a value, and wrong primitive or array-item types are rejected. Tool and argument
 names must match `tracker mcp schema --json` exactly; there are no silent aliases.
 
-`atlas.ticket.create` always requires `type`. Its MCP handler can store a template name but does not
-apply template defaults; deriving type from a selected template is supported by the CLI
-`tracker ticket create` path only.
+`atlas.ticket.create` applies the same workspace template as `tracker ticket create`. Non-empty
+explicit fields take precedence. A template may fill type, labels, reviewer, description,
+acceptance criteria, policy, blueprint and skill hint. Supply `type` when the template lacks one.
+For compatibility, an explicit type plus a missing template records the name and returns a
+`template_not_found` warning in `warnings`. An unreadable template, an invalid name, or a
+missing type after applying defaults yields `invalid_input`.
 
 Every high-impact mutation also requires:
 

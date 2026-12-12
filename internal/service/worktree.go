@@ -230,46 +230,21 @@ func runBranchName(ticketID string, runID string) string {
 }
 
 func worktreeDirtySourceRepo(ctx context.Context, scm SCMService) (bool, error) {
-	output, err := scm.gitOutput(ctx, "status", "--porcelain", "--untracked-files=all")
-	if err != nil {
-		return false, err
-	}
-	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
-		path := strings.TrimSpace(line)
-		if path == "" {
-			continue
-		}
-		if len(path) > 3 {
-			path = strings.TrimSpace(path[3:])
-		}
-		if strings.Contains(path, " -> ") {
-			parts := strings.SplitN(path, " -> ", 2)
-			path = strings.TrimSpace(parts[1])
-		}
-		if !isAtlasWorkspacePath(path) {
-			return true, nil
-		}
-	}
-	return false, nil
+	files, err := scm.ChangedFiles(ctx)
+	return len(files) > 0, err
+}
+
+func dispatchRequiresCleanRepo(project contracts.Project) bool {
+	cfg := effectiveWorktreeConfig(project.Defaults.Worktrees)
+	return cfg.Enabled && cfg.DefaultMode != contracts.WorktreeModeDisabled &&
+		(cfg.RequireCleanMain || project.Defaults.ExecutionSafety.RequireCleanRepo)
 }
 
 func dispatchRepoDirtyBlocker(ctx context.Context, root string, project contracts.Project) (bool, error) {
-	cfg := effectiveWorktreeConfig(project.Defaults.Worktrees)
-	if !cfg.Enabled || cfg.DefaultMode == contracts.WorktreeModeDisabled {
+	if !dispatchRequiresCleanRepo(project) {
 		return false, nil
 	}
-	scm := SCMService{Root: root}
-	repo, err := scm.RepoStatus(ctx)
-	if err != nil {
-		return false, err
-	}
-	if !repo.Present {
-		return false, nil
-	}
-	if !cfg.RequireCleanMain && !project.Defaults.ExecutionSafety.RequireCleanRepo {
-		return false, nil
-	}
-	return worktreeDirtySourceRepo(ctx, scm)
+	return worktreeDirtySourceRepo(ctx, SCMService{Root: root})
 }
 
 func isAtlasWorkspacePath(path string) bool {

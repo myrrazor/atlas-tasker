@@ -1,3 +1,6 @@
+{{define "boardContext"}}<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<input type="hidden" name="return_filters" value="{{.FilterValues.Encode}}">{{end}}
+
 {{define "revInput"}}<input type="hidden" name="expected_revision" value="{{ticketRevision .}}">{{end}}
 
 {{define "commentThread"}}
@@ -43,8 +46,9 @@
 
     <div class="board-toolbar">
     <details class="filters-shell">
-      <summary>{{t "board.filters.title"}}</summary>
+      <summary>{{t "board.filters.title"}}{{range $name, $values := .FilterValues}}{{if and (ne $name "project") (ne $name "column")}} · {{$name}}={{index $values 0}}{{end}}{{end}}</summary>
       <form class="filters" method="get" action="{{.BoardPath}}">
+        {{if .ColumnExplicit}}<input type="hidden" name="column" value="{{.ActiveColumn}}">{{end}}
         {{/* only echo an explicit project — the server default must not become
              an explicit filter that empties saved views on the next submit */}}
         <label>{{t "board.field.project"}} <input name="project" value="{{if .ProjectExplicit}}{{.Project}}{{end}}" placeholder="{{if .Project}}{{.Project}}{{else}}APP{{end}}"></label>
@@ -94,7 +98,7 @@
     <details class="filters-shell">
       <summary>Register agent</summary>
       <form class="filters" method="post" action="{{.ActionPrefix}}/actions/agents/create">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        {{template "boardContext" $}}
         <input type="hidden" name="actor" value="{{.Actor}}">
         {{if .Project}}<input type="hidden" name="return_project" value="{{.Project}}">{{end}}
         <label>Agent id <input name="agent_id" placeholder="builder-1" required></label>
@@ -114,10 +118,11 @@
     </details>
     {{end}}
     {{if not .ReadOnly}}
-    <details class="filters-shell bulk-shell">
+    {{$bulk := .FormFor "bulk"}}
+    <details class="filters-shell bulk-shell" {{if $bulk}}open{{end}}>
       <summary>Bulk</summary>
       <form class="filters" method="post" action="{{.ActionPrefix}}/actions/tickets/bulk" data-confirm="Apply this bulk action to the listed tickets?">
-        <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+        {{template "boardContext" $}}
         <input type="hidden" name="actor" value="{{.Actor}}">
         <input type="hidden" name="confirm" value="1">
         {{if .Project}}<input type="hidden" name="return_project" value="{{.Project}}">{{end}}
@@ -126,16 +131,16 @@
         {{end}}{{end}}
         <label>Kind
           <select name="kind">
-            <option value="move">Move</option>
-            <option value="assign">Assign</option>
-            <option value="request_review">Request review</option>
-            <option value="complete">Complete</option>
+            <option value="move" {{if eq (formValue $bulk "kind" "") "move"}}selected{{end}}>Move</option>
+            <option value="assign" {{if eq (formValue $bulk "kind" "") "assign"}}selected{{end}}>Assign</option>
+            <option value="request_review" {{if eq (formValue $bulk "kind" "") "request_review"}}selected{{end}}>Request review</option>
+            <option value="complete" {{if eq (formValue $bulk "kind" "") "complete"}}selected{{end}}>Complete</option>
           </select>
         </label>
-        <label>Ticket IDs <input name="ticket_ids" placeholder="DEMO-1, DEMO-2" required></label>
-        <label>Status <input name="status" placeholder="ready"></label>
-        <label>{{t "board.field.assignee"}} <input name="assignee" placeholder="human:owner"></label>
-        <label>{{t "board.field.reason"}} <input name="reason" value="web bulk ticket action"></label>
+        <label>Ticket IDs <input name="ticket_ids" value="{{formValue $bulk "ticket_ids" ""}}" placeholder="DEMO-1, DEMO-2" required></label>
+        <label>Status <input name="status" value="{{formValue $bulk "status" ""}}" placeholder="ready"></label>
+        <label>{{t "board.field.assignee"}} <input name="assignee" value="{{formValue $bulk "assignee" ""}}" placeholder="human:owner"></label>
+        <label>{{t "board.field.reason"}} <input name="reason" value="{{formValue $bulk "reason" "web bulk ticket action"}}"></label>
         <button type="submit">Apply</button>
       </form>
     </details>
@@ -167,7 +172,7 @@
     <nav class="mobile-columns" aria-label="{{t "board.columns.aria"}}">
       {{range .Columns}}
         {{if or (ne (statusKey .Status) "canceled") .ActiveMobile}}
-        <a class="{{if .ActiveMobile}}active{{end}}" href="{{if .BoardPath}}{{.BoardPath}}{{else}}{{$.BoardPath}}{{end}}?column={{.Status}}{{if $.ProjectExplicit}}&amp;project={{$.Project}}{{end}}{{if $.View}}&amp;view={{$.View}}{{end}}{{if $.Query}}&amp;q={{$.Query}}{{end}}">{{t (statusMessageKey .Status)}} <span>{{.Count}}</span></a>
+        <a class="{{if .ActiveMobile}}active{{end}}" href="{{$.ColumnPath .Status}}">{{t (statusMessageKey .Status)}} <span>{{.Count}}</span></a>
         {{end}}
       {{end}}
     </nav>
@@ -244,7 +249,7 @@
 {{end}}
 
 {{define "card"}}
-<a class="ticket-card" href="{{if .BoardPath}}{{.BoardPath}}?ticket={{.Ticket.ID}}{{else}}?ticket={{.Ticket.ID}}{{end}}"
+<a class="ticket-card" href="{{.Href}}"
   data-ticket-id="{{.Ticket.ID}}"
   data-revision="{{ticketRevision .Ticket}}"
   data-title="{{.Ticket.Title}}"
@@ -288,7 +293,7 @@
 </div>
 <form class="drawer-form" method="post" action="{{.ActionPrefix}}/actions/tickets/create" autocomplete="off">
   {{$cf := .FormFor "create"}}
-  <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+  {{template "boardContext" $}}
   <input type="hidden" name="submit_id" value="{{formValue $cf "submit_id" .SubmitID}}">
   <input type="hidden" name="actor" value="{{.Actor}}">
   {{if .Project}}<input type="hidden" name="return_project" value="{{.Project}}">{{end}}
@@ -373,7 +378,7 @@
     <p class="ticket-schedule-status"><a href="{{$.SchedulePath}}{{if $.ProjectExplicit}}?project={{$.Project}}{{end}}">Open timeline</a></p>
     {{if $d.Ticket.Schedule}}
       <p class="ticket-schedule-status">
-        <strong>{{$d.Ticket.Assignee}}</strong> ·
+        {{if $.Detail.ScheduleRunner}}<strong>{{$.Detail.ScheduleRunner}}</strong> ·{{end}}
         {{if $d.Ticket.Schedule.Error}}<span class="danger">Failed</span>{{else if not $d.Ticket.Schedule.TriggeredAt.IsZero}}<span class="active">Triggered</span>{{else}}<span>Scheduled</span>{{end}}
         · {{$.LocationName}}
       </p>
@@ -382,7 +387,7 @@
       <p class="ticket-schedule-status">Set a human reminder or wake an enabled Atlas agent at a specific time.</p>
     {{end}}
     <form class="drawer-form compact" method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/schedule">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <div class="form-row">
@@ -398,7 +403,7 @@
     </form>
     {{if $d.Ticket.Schedule}}
     <form class="ticket-schedule-clear" method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/schedule/clear">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <input type="hidden" name="reason" value="web clear ticket schedule">
@@ -409,7 +414,7 @@
   <details class="edit-box" {{if $.FormFor "edit"}}open{{end}}>
     <summary>{{t "board.section.edit"}}</summary>
     <form class="drawer-form compact" method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/edit">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       {{$ef := $.FormFor "edit"}}
@@ -441,7 +446,7 @@
   <h2>{{t "board.section.comments"}}</h2>
   {{template "commentThread" .}}
   <form class="drawer-form compact" method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/comment">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     <textarea name="body" rows="3" placeholder="{{t "board.section.comment_placeholder"}}">{{formValue ($.FormFor "comment") "body" ""}}</textarea>
@@ -460,12 +465,12 @@
     <span>{{t "board.section.open_gates"}}</span><strong>{{len $d.Gates}}</strong>
   </div>
   <h2>{{t "board.section.blockers"}}</h2>
-  <ul class="check-list">{{range $d.Ticket.BlockedBy}}<li>{{.}} <form class="inline-grant" method="post" action="{{$.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/unlink"><input type="hidden" name="csrf_token" value="{{$.CSRFToken}}"><input type="hidden" name="actor" value="{{$.Actor}}">{{template "revInput" $d.Ticket}}<input type="hidden" name="other_id" value="{{.}}"><input type="hidden" name="reason" value="web unlink ticket"><button type="submit" {{if $.ReadOnly}}disabled{{end}}>Unlink</button></form></li>{{else}}<li>{{t "board.section.no_blockers"}}</li>{{end}}</ul>
+  <ul class="check-list">{{range $d.Ticket.BlockedBy}}<li>{{.}} <form class="inline-grant" method="post" action="{{$.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/unlink">{{template "boardContext" $}}<input type="hidden" name="actor" value="{{$.Actor}}">{{template "revInput" $d.Ticket}}<input type="hidden" name="other_id" value="{{.}}"><input type="hidden" name="reason" value="web unlink ticket"><button type="submit" {{if $.ReadOnly}}disabled{{end}}>Unlink</button></form></li>{{else}}<li>{{t "board.section.no_blockers"}}</li>{{end}}</ul>
   <h2>Depends on this</h2>
   <ul class="check-list">{{range $d.Ticket.Blocks}}<li>{{.}}</li>{{else}}<li>No downstream tickets recorded.</li>{{end}}</ul>
   {{if $d.Ticket.Parent}}<p class="form-help">Parent {{$d.Ticket.Parent}}</p>{{end}}
   <form class="drawer-form compact" method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/link">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     {{$lf := $.FormFor "link"}}
@@ -518,16 +523,16 @@
   {{$mode := printf "%s" $d.EffectivePolicy.CompletionMode}}
   {{if eq $st "in-progress"}}
   <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/request-review">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     <input type="hidden" name="reason" value="web request review">
     <button class="primary-action" type="submit" {{if $.ReadOnly}}disabled{{end}}>{{t "board.action.request_review"}}</button>
   </form>
   {{end}}
-  {{if eq $st "in-review"}}
+  {{if and (eq $st "in-review") (ne $review "approved")}}
   <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/approve">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     <input type="hidden" name="reason" value="web approve">
@@ -536,7 +541,7 @@
   {{end}}
   {{if or (and (eq $st "in-progress") (eq $mode "open")) (and (eq $st "in-review") (eq $review "approved"))}}
   <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/complete">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     <input type="hidden" name="reason" value="web complete">
@@ -544,14 +549,14 @@
   </form>
   {{end}}
   <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/claim">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     <input type="hidden" name="reason" value="web claim ticket">
     <button class="secondary-action" type="submit" {{if or $.ReadOnly $d.Ticket.Archived}}disabled{{end}}>Claim</button>
   </form>
   <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/release">
-    <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+    {{template "boardContext" $}}
     <input type="hidden" name="actor" value="{{$.Actor}}">
     {{template "revInput" $d.Ticket}}
     <input type="hidden" name="reason" value="web release ticket">
@@ -560,8 +565,17 @@
   <details class="more-actions">
     <summary>{{t "board.action.more"}}</summary>
     <div class="more-panel">
+    {{if and (eq $st "in-review") (ne $review "approved")}}
+    <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/reject">
+      {{template "boardContext" $}}
+      <input type="hidden" name="actor" value="{{$.Actor}}">
+      {{template "revInput" $d.Ticket}}
+      <label>{{t "board.field.reason"}} <input name="reason" required></label>
+      <button type="submit" {{if $.ReadOnly}}disabled{{end}}>{{t "board.action.reject"}}</button>
+    </form>
+    {{end}}
     <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/move">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <input type="hidden" name="reason" value="web move">
@@ -578,7 +592,7 @@
       <button type="submit" {{if $.ReadOnly}}disabled{{end}}>{{t "board.action.move"}}</button>
     </form>
     <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/assign">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <input type="hidden" name="reason" value="web assign">
@@ -586,7 +600,7 @@
       <button type="submit" {{if $.ReadOnly}}disabled{{end}}>Assign</button>
     </form>
     <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/label/add">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <input type="hidden" name="reason" value="web add label">
@@ -594,7 +608,7 @@
       <button type="submit" {{if $.ReadOnly}}disabled{{end}}>Add label</button>
     </form>
     <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/move" data-confirm="Cancel {{$d.Ticket.ID}}? It will move to Canceled.">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <input type="hidden" name="status" value="canceled">
@@ -602,7 +616,7 @@
       <button type="submit" {{if or $.ReadOnly $d.Ticket.Archived}}disabled{{end}}>Cancel ticket</button>
     </form>
     <form method="post" action="{{.ActionPrefix}}/actions/tickets/{{$d.Ticket.ID}}/delete" data-confirm="Delete {{$d.Ticket.ID}} “{{$d.Ticket.Title}}”? It will leave the active board. Files and history are kept, but the ticket cannot be restored.">
-      <input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+      {{template "boardContext" $}}
       <input type="hidden" name="actor" value="{{$.Actor}}">
       {{template "revInput" $d.Ticket}}
       <input type="hidden" name="reason" value="web delete ticket">

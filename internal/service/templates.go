@@ -58,14 +58,47 @@ func (s *QueryService) Template(_ context.Context, name string) (TemplateView, e
 	if !templateNamePattern.MatchString(name) {
 		return TemplateView{}, fmt.Errorf("template name must match ^[A-Za-z][A-Za-z0-9_-]{0,63}$")
 	}
-	path := filepath.Join(storage.TrackerDir(s.Root), "templates", name+".md")
-	raw, err := os.ReadFile(path)
+	root, err := os.OpenRoot(s.Root)
+	if err != nil {
+		return TemplateView{}, err
+	}
+	defer root.Close()
+	path := filepath.Join(storage.TrackerDirName, "templates", name+".md")
+	raw, err := root.ReadFile(path)
 	if err != nil {
 		return TemplateView{}, err
 	}
 	view, err := ParseTemplate(name, string(raw))
-	view.Path = path
+	view.Path = filepath.Join(s.Root, path)
 	return view, err
+}
+
+// ApplyDefaults fills blank creation fields the same way for the CLI and MCP.
+func (template TemplateView) ApplyDefaults(ticket *contracts.TicketSnapshot) {
+	if strings.TrimSpace(string(ticket.Type)) == "" {
+		ticket.Type = template.Type
+	}
+	if len(ticket.Labels) == 0 && len(template.Labels) > 0 {
+		ticket.Labels = append([]string{}, template.Labels...)
+	}
+	if ticket.Reviewer == "" && template.Reviewer != "" {
+		ticket.Reviewer = template.Reviewer
+	}
+	if strings.TrimSpace(ticket.Description) == "" && strings.TrimSpace(template.Description) != "" {
+		ticket.Description = template.Description
+	}
+	if len(ticket.AcceptanceCriteria) == 0 && len(template.Acceptance) > 0 {
+		ticket.AcceptanceCriteria = append([]string{}, template.Acceptance...)
+	}
+	if !ticket.Policy.HasOverrides() && template.Policy.HasOverrides() {
+		ticket.Policy = template.Policy
+	}
+	if ticket.Blueprint == "" {
+		ticket.Blueprint = template.Blueprint
+	}
+	if ticket.SkillHint == "" {
+		ticket.SkillHint = template.SkillHint
+	}
 }
 
 // ParseTemplate reads the same template metadata for stored and built-in

@@ -12,9 +12,11 @@ Eligibility filters:
 - source repo cleanliness
 - runbook stage requirements
 
-Dispatch also expects a clean git workspace when worktree-backed execution is enabled. If a source-built binary or Atlas projection file is making the repo dirty, exclude local-only files such as `tracker`, `.tracker/write.lock`, `.tracker/index.sqlite`, `.tracker/index.sqlite-wal`, and `.tracker/index.sqlite-shm`, then commit the ticket/agent state before dispatch.
+When the worktree policy requires a clean source tree, staged and unstaged edits to Atlas ticket files, project metadata and `.tracker/` do not block dispatch. Commit or stash source changes and exclude local build outputs such as `tracker`. Dispatch checks eligibility again under the workspace write lock before creating a run or worktree.
 
-`--agent` accepts either a bare agent id such as `builder-1` or a qualified actor form such as `agent:builder-1`. An agent may dispatch itself to its own eligible work without project membership; dispatching another agent still goes through the normal membership, permission-profile, and policy checks.
+`--agent` accepts either a bare agent ID such as `builder-1` or a qualified actor form such as `agent:builder-1`. An agent may dispatch itself to its own eligible work without project membership. Dispatching another agent still goes through the normal membership, permission-profile, and policy checks.
+
+Agent creation defaults to enabled. Use `--enabled=false` to create a disabled profile. Creating an existing agent returns a conflict. Use `tracker agent edit` to change the profile.
 
 Dispatch modes:
 - manual assignment

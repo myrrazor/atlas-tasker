@@ -20,6 +20,7 @@ import (
 
 	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
+	"github.com/myrrazor/atlas-tasker/internal/domain"
 	"github.com/myrrazor/atlas-tasker/internal/storage"
 )
 
@@ -60,17 +61,19 @@ type ImportPlanItem struct {
 	SourceRef   string   `json:"source_ref,omitempty"`
 	ParentRef   string   `json:"parent_ref,omitempty"`
 	BlockedBy   []string `json:"blocked_by,omitempty"`
+	Blocks      []string `json:"blocks,omitempty"`
 }
 
 type ImportPlan struct {
-	SourcePath  string                     `json:"source_path"`
-	SourceType  contracts.ImportSourceType `json:"source_type"`
-	Fingerprint string                     `json:"fingerprint"`
-	Warnings    []string                   `json:"warnings,omitempty"`
-	Errors      []string                   `json:"errors,omitempty"`
-	Conflicts   []string                   `json:"conflicts,omitempty"`
-	Items       []ImportPlanItem           `json:"items,omitempty"`
-	FileCount   int                        `json:"file_count,omitempty"`
+	DirectedJiraLinks bool                       `json:"directed_jira_links,omitempty"`
+	SourcePath        string                     `json:"source_path"`
+	SourceType        contracts.ImportSourceType `json:"source_type"`
+	Fingerprint       string                     `json:"fingerprint"`
+	Warnings          []string                   `json:"warnings,omitempty"`
+	Errors            []string                   `json:"errors,omitempty"`
+	Conflicts         []string                   `json:"conflicts,omitempty"`
+	Items             []ImportPlanItem           `json:"items,omitempty"`
+	FileCount         int                        `json:"file_count,omitempty"`
 }
 
 type ImportJobDetailView struct {
@@ -224,6 +227,9 @@ func (s *ActionService) PreviewImport(ctx context.Context, sourcePath string, ac
 		if err != nil {
 			return ImportJobDetailView{}, err
 		}
+		if err := s.preflightStructuredImport(ctx, &plan); err != nil {
+			return ImportJobDetailView{}, err
+		}
 		jobID := "import_" + NewOpaqueID()
 		logPath := filepath.Join(storage.ImportsDir(s.Root), jobID+".plan.json")
 		if err := os.MkdirAll(storage.ImportsDir(s.Root), 0o755); err != nil {
@@ -268,6 +274,13 @@ func (s *ActionService) ApplyImport(ctx context.Context, jobID string, actor con
 		if err != nil {
 			return ImportJobDetailView{}, err
 		}
+		// Old Jira previews stored both dependency directions in blocked_by.
+		if plan.SourceType == contracts.ImportSourceJiraCSV && !plan.DirectedJiraLinks {
+			return ImportJobDetailView{}, apperr.New(apperr.CodeConflict, "outdated Jira dependency mapping. Preview the CSV again before applying")
+		}
+		if err := s.preflightStructuredImport(ctx, &plan); err != nil {
+			return ImportJobDetailView{}, err
+		}
 		if len(plan.Errors) > 0 || len(plan.Conflicts) > 0 {
 			job.Status = contracts.ImportJobFailed
 			job.PartialApplied = false
@@ -310,9 +323,7 @@ func (s *ActionService) ApplyImport(ctx context.Context, jobID string, actor con
 			switch plan.SourceType {
 			case contracts.ImportSourceAtlasBundle:
 				return applyAtlasBundleImport(ctx, s.Root, plan)
-			case contracts.ImportSourceJiraCSV:
-				return applyStructuredImport(ctx, s, plan, actor, reason)
-			case contracts.ImportSourceGitHubExport:
+			case contracts.ImportSourceJiraCSV, contracts.ImportSourceGitHubExport:
 				return applyStructuredImport(ctx, s, plan, actor, reason)
 			default:
 				return apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("unsupported import source: %s", plan.SourceType))
@@ -681,10 +692,20 @@ func buildImportPlan(root string, sourcePath string) (ImportPlan, error) {
 	switch sourceType {
 	case contracts.ImportSourceAtlasBundle:
 		return previewAtlasBundle(root, resolved)
-	case contracts.ImportSourceJiraCSV:
-		return previewJiraCSV(root, resolved)
-	case contracts.ImportSourceGitHubExport:
-		return previewGitHubExport(root, resolved)
+	case contracts.ImportSourceJiraCSV, contracts.ImportSourceGitHubExport:
+		parse := parseJiraCSV
+		if sourceType == contracts.ImportSourceGitHubExport {
+			parse = parseGitHubExport
+		}
+		rows, err := parse(resolved)
+		if err != nil {
+			return ImportPlan{}, err
+		}
+		fingerprint, err := fileSHA256(resolved)
+		if err != nil {
+			return ImportPlan{}, err
+		}
+		return ImportPlan{SourcePath: resolved, SourceType: sourceType, Fingerprint: fingerprint, Items: rows, DirectedJiraLinks: sourceType == contracts.ImportSourceJiraCSV}, nil
 	default:
 		return ImportPlan{}, apperr.New(apperr.CodeInvalidInput, fmt.Sprintf("unsupported import source: %s", sourceType))
 	}
@@ -727,6 +748,9 @@ func previewAtlasBundle(root string, sourcePath string) (ImportPlan, error) {
 		}
 		seen[filePath] = struct{}{}
 		if skipAtlasBundleImportPath(filePath) {
+			if filePath == ".tracker/config.toml" {
+				plan.Warnings = append(plan.Warnings, "atlas_bundle_destination_config_preserved")
+			}
 			return
 		}
 		if invalidImportPath(filePath) {
@@ -759,55 +783,6 @@ func previewAtlasBundle(root string, sourcePath string) (ImportPlan, error) {
 		}
 		return plan.Items[i].ProjectKey < plan.Items[j].ProjectKey
 	})
-	plan.Conflicts = dedupeStrings(plan.Conflicts)
-	plan.Errors = dedupeStrings(plan.Errors)
-	return plan, nil
-}
-
-func previewJiraCSV(root string, sourcePath string) (ImportPlan, error) {
-	rows, err := parseJiraCSV(sourcePath)
-	if err != nil {
-		return ImportPlan{}, err
-	}
-	fingerprint, err := fileSHA256(sourcePath)
-	if err != nil {
-		return ImportPlan{}, err
-	}
-	plan := ImportPlan{SourcePath: sourcePath, SourceType: contracts.ImportSourceJiraCSV, Fingerprint: fingerprint}
-	for _, row := range rows {
-		plan.Items = append(plan.Items, row)
-		if row.ProjectKey == "" || row.TicketID == "" || row.Title == "" {
-			plan.Errors = append(plan.Errors, "jira_row_missing_required_fields:"+row.SourceRef)
-			continue
-		}
-		if _, err := os.Stat(storage.TicketFile(root, row.ProjectKey, row.TicketID)); err == nil {
-			plan.Conflicts = append(plan.Conflicts, "ticket_conflict:"+row.TicketID)
-		}
-	}
-	plan.Conflicts = dedupeStrings(plan.Conflicts)
-	plan.Errors = dedupeStrings(plan.Errors)
-	return plan, nil
-}
-
-func previewGitHubExport(root string, sourcePath string) (ImportPlan, error) {
-	rows, err := parseGitHubExport(sourcePath)
-	if err != nil {
-		return ImportPlan{}, err
-	}
-	fingerprint, err := fileSHA256(sourcePath)
-	if err != nil {
-		return ImportPlan{}, err
-	}
-	plan := ImportPlan{SourcePath: sourcePath, SourceType: contracts.ImportSourceGitHubExport, Fingerprint: fingerprint, Items: rows}
-	for _, row := range rows {
-		if row.ProjectKey == "" || row.TicketID == "" || row.Title == "" {
-			plan.Errors = append(plan.Errors, "github_row_missing_required_fields:"+row.SourceRef)
-			continue
-		}
-		if _, err := os.Stat(storage.TicketFile(root, row.ProjectKey, row.TicketID)); err == nil {
-			plan.Conflicts = append(plan.Conflicts, "ticket_conflict:"+row.TicketID)
-		}
-	}
 	plan.Conflicts = dedupeStrings(plan.Conflicts)
 	plan.Errors = dedupeStrings(plan.Errors)
 	return plan, nil
@@ -891,13 +866,95 @@ func applyAtlasBundleImport(ctx context.Context, root string, plan ImportPlan) e
 	return nil
 }
 
-func applyStructuredImport(ctx context.Context, s *ActionService, plan ImportPlan, actor contracts.Actor, reason string) error {
-	projectNames := map[string]string{}
-	createdTicketIDs := map[string]struct{}{}
-	for _, item := range plan.Items {
-		if strings.TrimSpace(item.ProjectKey) == "" {
+func (item ImportPlanItem) snapshot(now time.Time) contracts.TicketSnapshot {
+	return contracts.TicketSnapshot{
+		ID: item.TicketID, Project: item.ProjectKey, Title: item.Title,
+		Type: importTicketType(item.Type), Status: importTicketStatus(item.Status),
+		Priority: importTicketPriority(item.Priority), Notes: strings.TrimSpace(item.SourceRef),
+		CreatedAt: now, UpdatedAt: now, SchemaVersion: contracts.CurrentSchemaVersion,
+	}
+}
+
+// A row that says A blocks B and another saying B is blocked by A describe
+// one edge. Use the same list for validation and the eventual tracked writes.
+type importLink struct {
+	from, to string
+	kind     domain.LinkKind
+}
+
+func (p ImportPlan) links(visit func(int, importLink) error) error {
+	seen := map[importLink]bool{}
+	for i, item := range p.Items {
+		var edges []importLink
+		if item.ParentRef != "" {
+			edges = append(edges, importLink{item.TicketID, item.ParentRef, domain.LinkParent})
+		}
+		for _, target := range item.Blocks {
+			edges = append(edges, importLink{item.TicketID, target, domain.LinkBlocks})
+		}
+		for _, blocker := range item.BlockedBy {
+			edges = append(edges, importLink{blocker, item.TicketID, domain.LinkBlocks})
+		}
+		for _, edge := range edges {
+			if !seen[edge] {
+				seen[edge] = true
+				if err := visit(i, edge); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Run once at preview and once under the apply lock. An existing workspace
+// can gain a colliding ticket between the two calls.
+func (s *ActionService) preflightStructuredImport(ctx context.Context, plan *ImportPlan) error {
+	if (plan.SourceType != contracts.ImportSourceJiraCSV && plan.SourceType != contracts.ImportSourceGitHubExport) || len(plan.Errors)+len(plan.Conflicts) > 0 {
+		return nil
+	}
+	mapped, err := s.loadTicketsMap(ctx)
+	if err != nil {
+		return err
+	}
+	firstRow := 1
+	if plan.SourceType == contracts.ImportSourceJiraCSV {
+		firstRow++ // The CSV header occupies row one.
+	}
+	seen := map[string]int{}
+	for i, item := range plan.Items {
+		row := firstRow + i
+		ticket := item.snapshot(s.now())
+		if err := ticket.ValidateForCreate(); err != nil {
+			plan.Errors = append(plan.Errors, fmt.Sprintf("row %d: %v", row, err))
 			continue
 		}
+		if previous, exists := seen[ticket.ID]; exists {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("duplicate_ticket:%s (rows %d and %d)", ticket.ID, previous, row))
+			continue
+		}
+		seen[ticket.ID] = row
+		if _, exists := mapped[ticket.ID]; exists {
+			plan.Conflicts = append(plan.Conflicts, fmt.Sprintf("ticket_conflict:%s (row %d)", ticket.ID, row))
+			continue
+		}
+		mapped[ticket.ID] = ticket
+	}
+	return plan.links(func(i int, edge importLink) error {
+		err := domain.ApplyLink(mapped, edge.from, edge.to, edge.kind)
+		if err == nil {
+			err = validateLinkedTickets(mapped, edge.from, edge.to)
+		}
+		if err != nil {
+			plan.Errors = append(plan.Errors, fmt.Sprintf("row %d: %v", firstRow+i, err))
+		}
+		return nil
+	})
+}
+
+func applyStructuredImport(ctx context.Context, s *ActionService, plan ImportPlan, actor contracts.Actor, reason string) error {
+	projectNames := map[string]string{}
+	for _, item := range plan.Items {
 		projectNames[item.ProjectKey] = firstNonEmpty(strings.TrimSpace(item.ProjectName), item.ProjectKey)
 	}
 	for key, name := range projectNames {
@@ -909,71 +966,14 @@ func applyStructuredImport(ctx context.Context, s *ActionService, plan ImportPla
 		}
 	}
 	for _, item := range plan.Items {
-		if item.ProjectKey == "" || item.TicketID == "" || item.Title == "" {
-			continue
-		}
-		ticket := contracts.TicketSnapshot{
-			ID:            item.TicketID,
-			Project:       item.ProjectKey,
-			Title:         item.Title,
-			Type:          importTicketType(item.Type),
-			Status:        importTicketStatus(item.Status),
-			Priority:      importTicketPriority(item.Priority),
-			Labels:        nil,
-			CreatedAt:     s.now(),
-			UpdatedAt:     s.now(),
-			SchemaVersion: contracts.CurrentSchemaVersion,
-			Notes:         strings.TrimSpace(item.SourceRef),
-		}
-		if err := ensureTicketDoesNotExist(ctx, s.Tickets, ticket.ID); err != nil {
-			return err
-		}
-		if _, err := s.CreateTrackedTicket(ctx, ticket, actor, reason); err != nil {
-			return err
-		}
-		createdTicketIDs[ticket.ID] = struct{}{}
-	}
-	for _, item := range plan.Items {
-		if item.ParentRef == "" || item.TicketID == "" {
-			continue
-		}
-		if _, ok := createdTicketIDs[item.TicketID]; !ok {
-			continue
-		}
-		child, err := s.Tickets.GetTicket(ctx, item.TicketID)
-		if err != nil {
-			return err
-		}
-		child.Parent = item.ParentRef
-		if _, err := s.SaveTrackedTicket(ctx, child, actor, "link imported parent"); err != nil {
+		if _, err := s.CreateTrackedTicket(ctx, item.snapshot(s.now()), actor, reason); err != nil {
 			return err
 		}
 	}
-	for _, item := range plan.Items {
-		for _, blocker := range item.BlockedBy {
-			if blocker == "" || item.TicketID == "" {
-				continue
-			}
-			ticket, err := s.Tickets.GetTicket(ctx, item.TicketID)
-			if err != nil {
-				return err
-			}
-			if !slicesContains(ticket.BlockedBy, blocker) {
-				ticket.BlockedBy = append(ticket.BlockedBy, blocker)
-			}
-			if _, err := s.SaveTrackedTicket(ctx, ticket, actor, "link imported blocker"); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func ensureTicketDoesNotExist(ctx context.Context, store contracts.TicketStore, ticketID string) error {
-	if _, err := store.GetTicket(ctx, ticketID); err == nil {
-		return apperr.New(apperr.CodeConflict, "ticket already exists: "+ticketID)
-	}
-	return nil
+	return plan.links(func(_ int, edge importLink) error {
+		_, err := s.LinkTickets(ctx, edge.from, edge.to, edge.kind, actor, reason)
+		return err
+	})
 }
 
 func parseJiraCSV(sourcePath string) ([]ImportPlanItem, error) {
@@ -983,10 +983,9 @@ func parseJiraCSV(sourcePath string) ([]ImportPlanItem, error) {
 	}
 	defer file.Close()
 	reader := csv.NewReader(file)
-	reader.FieldsPerRecord = -1
 	rows, err := reader.ReadAll()
 	if err != nil {
-		return nil, apperr.New(apperr.CodeInvalidInput, "malformed csv input")
+		return nil, apperr.Wrap(apperr.CodeInvalidInput, err, "malformed csv input: %v", err)
 	}
 	if len(rows) == 0 {
 		return []ImportPlanItem{}, nil
@@ -1002,22 +1001,23 @@ func parseJiraCSV(sourcePath string) ([]ImportPlanItem, error) {
 			}
 			return ""
 		}
-		ticketID := firstNonEmpty(value("issue key", "key"), value("issue id"))
-		projectKey := value("project key")
+		ticketID := strings.ToUpper(firstNonEmpty(value("issue key", "key"), value("issue id")))
+		projectKey := strings.ToUpper(value("project key"))
 		if projectKey == "" && strings.Contains(ticketID, "-") {
-			projectKey = strings.TrimSpace(strings.SplitN(ticketID, "-", 2)[0])
+			projectKey = strings.TrimSpace(ticketID[:strings.LastIndex(ticketID, "-")])
 		}
 		item := ImportPlanItem{
 			ProjectKey:  projectKey,
 			ProjectName: value("project name", "project"),
 			TicketID:    ticketID,
-			Title:       firstNonEmpty(value("summary", "title"), "(untitled import)"),
+			Title:       value("summary", "title"),
 			Type:        value("issue type", "type"),
 			Status:      value("status"),
 			Priority:    value("priority"),
 			SourceRef:   ticketID,
-			ParentRef:   firstNonEmpty(value("parent", "epic link"), value("parent issue key")),
-			BlockedBy:   splitDelimited(firstNonEmpty(value("blocks"), value("blocked by"))),
+			ParentRef:   strings.ToUpper(firstNonEmpty(value("parent"), value("epic link"), value("parent issue key"))),
+			Blocks:      splitDelimited(strings.ToUpper(value("blocks"))),
+			BlockedBy:   splitDelimited(strings.ToUpper(value("blocked by"))),
 		}
 		items = append(items, item)
 	}
@@ -1040,12 +1040,15 @@ func parseGitHubExport(sourcePath string) ([]ImportPlanItem, error) {
 			projectKey = "GHI"
 		}
 		kind := firstNonEmpty(strings.TrimSpace(row.Kind), "issue")
-		ticketID := fmt.Sprintf("%s-%d", projectKey, row.Number)
+		ticketID := ""
+		if row.Number > 0 {
+			ticketID = fmt.Sprintf("%s-%d", projectKey, row.Number)
+		}
 		items = append(items, ImportPlanItem{
 			ProjectKey:  projectKey,
 			ProjectName: firstNonEmpty(strings.TrimSpace(row.ProjectName), projectKey),
 			TicketID:    ticketID,
-			Title:       firstNonEmpty(strings.TrimSpace(row.Title), "(untitled import)"),
+			Title:       strings.TrimSpace(row.Title),
 			Type:        kind,
 			Status:      row.Status,
 			Priority:    row.Priority,
@@ -1273,7 +1276,7 @@ func invalidImportPath(path string) bool {
 
 func skipAtlasBundleImportPath(path string) bool {
 	path = filepath.ToSlash(strings.TrimSpace(path))
-	return strings.HasPrefix(path, ".tracker/events/") || strings.HasPrefix(path, ".tracker/imports/")
+	return path == ".tracker/config.toml" || strings.HasPrefix(path, ".tracker/events/") || strings.HasPrefix(path, ".tracker/imports/")
 }
 
 func allowedAtlasBundleImportPath(raw string) bool {
@@ -1403,13 +1406,4 @@ func importTicketPriority(raw string) contracts.Priority {
 	default:
 		return contracts.PriorityMedium
 	}
-}
-
-func slicesContains(values []string, target string) bool {
-	for _, value := range values {
-		if strings.TrimSpace(value) == strings.TrimSpace(target) {
-			return true
-		}
-	}
-	return false
 }

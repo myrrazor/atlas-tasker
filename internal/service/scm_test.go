@@ -184,6 +184,75 @@ func writeFile(t *testing.T, path string, body string) {
 	}
 }
 
+func TestHandoffUsesExactTicketRefsAndRecordedTests(t *testing.T) {
+	root := t.TempDir()
+	initGitRepo(t, root)
+	writeFile(t, filepath.Join(root, "source file"), "original")
+	gitRun(t, root, "add", ".")
+	gitRun(t, root, "commit", "-m", "Fix [APP-1]")
+	wantHash := strings.TrimSpace(gitRun(t, root, "rev-parse", "HEAD"))
+	for _, subject := range []string{"APP-10: other", "APP-100", "MYAPP-1"} {
+		gitRun(t, root, "commit", "--allow-empty", "-m", subject)
+	}
+	if branchMatchesTicket("ticket/app-10-change", "APP-1") || !branchMatchesTicket("ticket/app-1-change", "APP-1") {
+		t.Fatal("branch match must use the full ticket ID")
+	}
+	writeFile(t, filepath.Join(root, "source file"), "changed")
+	run := contracts.RunSnapshot{RunID: "run_1", WorktreePath: root}
+	ticket := contracts.TicketSnapshot{ID: "APP-1", Title: "Verify fix"}
+	evidence := []contracts.EvidenceItem{
+		{EvidenceID: "note", Type: contracts.EvidenceTypeNote, Title: "plan"},
+		{EvidenceID: "check", Type: contracts.EvidenceTypeTestResult, Title: "go test ./...", Body: "failed"},
+	}
+	for _, n := range []int{1, 2} {
+		packet, err := buildHandoffPacket(context.Background(), root, run, ticket, evidence[:n], "human:owner", time.Now(), nil, nil, "", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(packet.CommitRefs) != 1 || packet.CommitRefs[0] != wantHash || len(packet.ChangedFiles) != 1 || packet.ChangedFiles[0] != "source file" {
+			t.Fatalf("unexpected Git context: %#v", packet)
+		}
+		if len(packet.Tests) != n-1 || n == 2 && packet.Tests[0] != "go test ./... — failed" {
+			t.Fatalf("expected only recorded test evidence: %#v", packet.Tests)
+		}
+	}
+}
+
+func TestDispatchDirtyCheckTrackedAtlasPaths(t *testing.T) {
+	root := t.TempDir()
+	initGitRepo(t, root)
+	ticket := filepath.Join("projects", "APP", "tickets", "APP-1.md")
+	events := filepath.Join(".tracker", "events", "APP.jsonl")
+	for _, path := range []string{ticket, events, "source.txt"} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, path)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(root, path), "initial "+path)
+	}
+	gitRun(t, root, "add", ".")
+	gitRun(t, root, "commit", "-m", "initial")
+	check := func(want bool) {
+		t.Helper()
+		got, err := dispatchRepoDirtyBlocker(context.Background(), root, contracts.Project{Key: "APP"})
+		if err != nil || got != want {
+			t.Fatalf("dirty=%t, want %t, err=%v", got, want, err)
+		}
+	}
+	writeFile(t, filepath.Join(root, ticket), "edited")
+	check(false)
+	gitRun(t, root, "add", ticket)
+	check(false)
+	writeFile(t, filepath.Join(root, events), "event")
+	check(false)
+	gitRun(t, root, "mv", ticket, ticket+".old")
+	check(false)
+	writeFile(t, filepath.Join(root, "source.txt"), "real source change")
+	check(true)
+	writeFile(t, filepath.Join(root, "source.txt"), "initial source.txt")
+	gitRun(t, root, "mv", "source.txt", ".tracker/renamed.txt")
+	check(true)
+}
+
 func TestSCMChangedFilesPreservesPorcelainPaths(t *testing.T) {
 	root := t.TempDir()
 	ctx := context.Background()

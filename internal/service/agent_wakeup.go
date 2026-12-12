@@ -406,25 +406,29 @@ func (s *ActionService) createAgentWakeup(ctx context.Context, notice agentWakeu
 		CreatedAt:       s.now(),
 		Metadata:        metadata,
 	}
-	event, err := s.newEvent(ctx, ticket.Project, wakeup.CreatedAt, contracts.ActorAtlasSystem, wakeup.Reason, contracts.EventAgentWorkAvailable, ticket.ID, map[string]any{"wakeup": wakeup})
-	if err != nil {
-		return err
-	}
-	if err := s.commitMutation(ctx, "agent work wakeup", "agent_wakeup", event, func(context.Context) error {
-		return store.SaveWakeup(wakeup)
-	}); err != nil {
+	if err := s.commitAgentWakeup(ctx, ticket.Project, wakeup); err != nil {
 		return err
 	}
 	if auto.Mode == AgentAutoModeCommand {
-		updated := launchAgentWakeupCommand(ctx, wakeup, auto)
-		_ = store.SaveWakeup(updated)
+		updated := launchAgentWakeupCommand(ctx, s.Root, wakeup, auto)
+		return store.SaveWakeup(updated)
 	}
 	return nil
 }
 
+func (s *ActionService) commitAgentWakeup(ctx context.Context, project string, wakeup AgentWakeup) error {
+	event, err := s.newEvent(ctx, project, wakeup.CreatedAt, contracts.ActorAtlasSystem, wakeup.Reason, contracts.EventAgentWorkAvailable, wakeup.TicketID, map[string]any{"wakeup": wakeup})
+	if err != nil {
+		return err
+	}
+	return s.commitMutation(ctx, "agent work wakeup", "agent_wakeup", event, func(context.Context) error {
+		return AgentWakeupStore{Root: s.Root}.SaveWakeup(wakeup)
+	})
+}
+
 func ticketCompletionEvent(event contracts.Event) bool {
 	switch event.Type {
-	case contracts.EventTicketMoved, contracts.EventTicketApproved, contracts.EventTicketClosed:
+	case contracts.EventTicketMoved, contracts.EventTicketApproved:
 		return true
 	default:
 		return false
@@ -520,7 +524,7 @@ func errorWithCauses(err error) string {
 	return msg
 }
 
-func launchAgentWakeupCommand(ctx context.Context, wakeup AgentWakeup, config AgentAutoConfig) AgentWakeup {
+func launchAgentWakeupCommand(ctx context.Context, root string, wakeup AgentWakeup, config AgentAutoConfig) AgentWakeup {
 	wakeup.Command = substituteWakeupArgv(config.Argv, wakeup)
 	if err := validateAgentAutoConfig(AgentAutoConfig{AgentID: config.AgentID, Mode: AgentAutoModeCommand, Argv: wakeup.Command}); err != nil {
 		wakeup.State = AgentWakeupFailed
@@ -531,6 +535,7 @@ func launchAgentWakeupCommand(ctx context.Context, wakeup AgentWakeup, config Ag
 	// canceled as soon as the triggering response is returned, so do not let
 	// that cancellation kill the newly launched agent process.
 	cmd := exec.CommandContext(context.WithoutCancel(ctx), wakeup.Command[0], wakeup.Command[1:]...)
+	cmd.Dir = root
 	if err := cmd.Start(); err != nil {
 		wakeup.State = AgentWakeupFailed
 		wakeup.Error = err.Error()

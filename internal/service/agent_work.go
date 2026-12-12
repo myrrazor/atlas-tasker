@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
+	"github.com/myrrazor/atlas-tasker/internal/domain"
 )
 
 const (
@@ -15,6 +16,7 @@ const (
 	AgentWorkReasonWaitingOwner      = "waiting_for_owner"
 	AgentWorkReasonNotReadyStatus    = "not_ready_status"
 	AgentWorkReasonClaimedByOther    = "claimed_by_other"
+	AgentWorkReasonAssignedToOther   = "assigned_to_other"
 	AgentWorkReasonPolicyBlocked     = "policy_blocked"
 	AgentWorkReasonAgentDisabled     = "agent_disabled"
 	AgentWorkReasonAgentAtCapacity   = "agent_at_capacity"
@@ -100,10 +102,6 @@ func (s *QueryService) classifyAgentWork(ctx context.Context, ticket contracts.T
 	if err != nil {
 		return AgentWorkEntry{}, false, err
 	}
-	boardStatus, err := s.BoardStatus(ctx, ticket)
-	if err != nil {
-		return AgentWorkEntry{}, false, err
-	}
 	blockers, err := unresolvedBlockersFromStore(ctx, s.Tickets, ticket)
 	if err != nil {
 		return AgentWorkEntry{}, false, err
@@ -129,22 +127,66 @@ func (s *QueryService) classifyAgentWork(ctx context.Context, ticket contracts.T
 		entry.ReasonCodes = appendReasonCode(entry.ReasonCodes, code)
 	}
 
-	if len(blockers) > 0 || boardStatus == contracts.StatusBlocked {
+	if len(blockers) > 0 || ticket.Status == contracts.StatusBlocked {
 		add(AgentWorkReasonDependencyBlocked)
 	}
-	if ticket.Lease.Active(s.now()) && ticket.Lease.Actor != "" && ticket.Lease.Actor != actor {
+	now := s.now()
+	if ticket.Lease.Active(now) && ticket.Lease.Actor != "" && ticket.Lease.Actor != actor {
 		add(AgentWorkReasonClaimedByOther)
 	}
-	if len(policy.AllowedWorkers) > 0 && !actorInList(actor, policy.AllowedWorkers) {
+	if profile != nil && !profile.Enabled {
+		add(AgentWorkReasonAgentDisabled)
+	}
+	// Reviewers and owners do not have to qualify as implementation workers.
+	// A review approval can leave the ticket in_review pending completion.
+	if ticket.Status == contracts.StatusInReview {
+		if ticket.ReviewState == contracts.ReviewStateApproved {
+			entry.Action = "complete"
+			if len(ticket.OpenGateIDs) > 0 {
+				add(AgentWorkReasonOpenGate)
+			}
+			if domain.CheckCompletionPermission(policy.CompletionMode, actor, effectiveReviewActor) != nil {
+				add(AgentWorkReasonWaitingOwner)
+			}
+			if len(entry.ReasonCodes) == 0 {
+				entry.State = AgentWorkAvailable
+				entry.Reason = "approved and ready for completion"
+				entry.Suggested = []string{fmt.Sprintf("tracker ticket complete %s --actor %s --reason \"approved work\"", ticket.ID, actor)}
+			}
+		} else {
+			entry.Action = "review"
+			if !canReviewTicket(ticket, policy, actor, now) {
+				add(AgentWorkReasonWaitingReview)
+			} else if blocked, err := s.approvalBlockedByGate(ctx, ticket, policy); err != nil {
+				return AgentWorkEntry{}, false, err
+			} else if blocked {
+				add(AgentWorkReasonOpenGate)
+			}
+			if len(entry.ReasonCodes) == 0 {
+				entry.State = AgentWorkAvailable
+				entry.Reason = "waiting for this reviewer"
+				entry.Suggested = suggestedReviewCommands(ticket.ID, actor)
+				if actor != "human:owner" && effectiveReviewActor != actor {
+					// An assignee without a configured reviewer may approve, but not reject.
+					entry.Suggested = entry.Suggested[:1]
+				}
+			}
+		}
+		if entry.State == AgentWorkPending {
+			entry.Reason = strings.Join(entry.ReasonCodes, ",")
+		}
+		return entry, true, nil
+	}
+	if !workerAllowedByPolicy(policy, actor) {
 		add(AgentWorkReasonPolicyBlocked)
 	}
-	if len(ticket.OpenGateIDs) > 0 && ticket.Status != contracts.StatusInReview {
+	if checkClaimAssignee(ticket, actor) != nil {
+		add(AgentWorkReasonAssignedToOther)
+	}
+	if len(ticket.OpenGateIDs) > 0 {
 		add(AgentWorkReasonOpenGate)
 	}
 	if profile != nil {
-		if !profile.Enabled {
-			add(AgentWorkReasonAgentDisabled)
-		}
 		if profile.MaxActiveRuns > 0 && activeCounts[profile.AgentID] >= profile.MaxActiveRuns && !activeRunOwnedBy(activeRuns, profile.AgentID) {
 			add(AgentWorkReasonAgentAtCapacity)
 		}
@@ -174,26 +216,15 @@ func (s *QueryService) classifyAgentWork(ctx context.Context, ticket contracts.T
 				entry.State = AgentWorkAvailable
 				entry.ReasonCodes = removeReasonCode(entry.ReasonCodes, AgentWorkReasonAgentAtCapacity)
 				entry.Reason = "continue active work"
-				entry.Suggested = suggestedContinueCommands(ticket.ID, actor)
+				entry.Suggested = suggestedContinueCommands(ticket.ID)
 			}
 		} else if len(entry.ReasonCodes) == 0 {
 			add(AgentWorkReasonNotReadyStatus)
 		}
-	case contracts.StatusInReview:
-		entry.Action = "review"
-		if effectiveReviewActor == actor || actor == contracts.Actor("human:owner") {
-			if len(blockers) == 0 {
-				entry.State = AgentWorkAvailable
-				entry.Reason = "waiting for this reviewer"
-				entry.Suggested = suggestedReviewCommands(ticket.ID, actor)
-			}
-		} else {
-			add(AgentWorkReasonWaitingReview)
-		}
 	case contracts.StatusBacklog, contracts.StatusBlocked:
 		entry.Action = "wait"
 		if len(entry.ReasonCodes) == 0 {
-			if unblockedBacklog(ticket, blockers) && (claimable || ticket.Assignee == actor || actor == contracts.Actor("human:owner")) {
+			if unblockedBacklog(ticket, blockers) {
 				entry.State = AgentWorkAvailable
 				entry.Action = "promote"
 				entry.Reason = "blockers resolved; promote to ready"
@@ -204,14 +235,7 @@ func (s *QueryService) classifyAgentWork(ctx context.Context, ticket contracts.T
 		}
 	default:
 		entry.Action = "wait"
-		if policy.CompletionMode == contracts.CompletionModeDualGate && ticket.ReviewState == contracts.ReviewStateApproved && actor == contracts.Actor("human:owner") {
-			entry.Action = "complete"
-			entry.State = AgentWorkAvailable
-			entry.Reason = "approved and waiting for owner completion"
-			entry.Suggested = []string{fmt.Sprintf("tracker ticket complete %s --actor %s --reason \"owner completion\"", ticket.ID, actor)}
-		} else {
-			add(AgentWorkReasonNotReadyStatus)
-		}
+		add(AgentWorkReasonNotReadyStatus)
 	}
 	if entry.State == AgentWorkPending && entry.Reason == "" {
 		entry.Reason = strings.Join(entry.ReasonCodes, ",")
@@ -275,9 +299,9 @@ func unblockedBacklog(ticket contracts.TicketSnapshot, unresolved []string) bool
 	return ticket.Status == contracts.StatusBacklog && len(ticket.BlockedBy) > 0 && len(unresolved) == 0
 }
 
-func suggestedContinueCommands(ticketID string, actor contracts.Actor) []string {
+func suggestedContinueCommands(ticketID string) []string {
 	return []string{
-		fmt.Sprintf("tracker ticket view %s --actor %s", ticketID, actor),
+		fmt.Sprintf("tracker ticket view %s", ticketID),
 		fmt.Sprintf("tracker run list --ticket %s --json", ticketID),
 	}
 }

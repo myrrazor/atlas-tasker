@@ -56,9 +56,9 @@ tracker integrations repair generic --yes
 tracker integrations disconnect generic --yes
 ```
 
-The release installer may offer `tracker setup` after an explicit TTY yes.
-Unattended install never initializes the current directory and never runs a
-second integration wizard.
+In a terminal, the release installer can offer to run `tracker init --no-open`
+in the current directory. Accept only if you want automatic agent setup there.
+Decline and run `tracker init --integrations` to choose clients yourself.
 
 ## Choose During Init
 
@@ -72,10 +72,11 @@ tracker init --integrations
 tracker integrations install
 ```
 
-`--integrations` requires an interactive terminal. Atlas checks the current
+`tracker init --integrations` asks before creating the workspace or changing
+any agent files. It requires an interactive terminal. Atlas checks the current
 `PATH`, the agent's home configuration directory, and agent-specific files in
-the workspace. Detected targets are checked by default; `generic` is always
-available but is never selected automatically.
+the workspace. Detected targets are checked by default. You can also select
+`generic` for a portable descriptor.
 
 The picker accepts:
 
@@ -85,8 +86,15 @@ The picker accepts:
 - `none` to finish without installing an integration
 - `q` to cancel the integration step
 
-Use `tracker init --skip-integrations` / `--no-agents` when initialization must
-not write agent files.
+Skipping or cancelling still creates the board. Atlas registers selected
+clients it detects and installs guidance for all selected targets. Use
+`tracker init --skip-integrations` or `--no-agents` to skip both steps entirely.
+
+For Codex, Atlas uses `$CODEX_HOME/config.toml` when the variable names an
+absolute directory. It defaults to `~/.codex/config.toml`. For Codex and Cursor,
+Atlas leaves custom or disabled `atlas-tasker` entries intact and reports the
+conflict. Check the existing entry before retrying. Atlas also reports custom
+worker skill files that it leaves in place.
 
 ## Install Later
 

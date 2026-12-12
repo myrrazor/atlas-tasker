@@ -8,6 +8,23 @@ import (
 	"github.com/myrrazor/atlas-tasker/internal/mcp/testhost"
 )
 
+func TestMergeServerRejectsInvalidDocumentsAndPreservesPrecision(t *testing.T) {
+	entry := adapter.StandardServerEntry{Type: "stdio", Command: "tracker", Args: []string{"mcp", "serve"}}
+	for _, invalid := range []string{"null", `{"mcpServers":null}`} {
+		if _, err := MergeJSONServer([]byte(invalid), "atlas-tasker", entry); err == nil {
+			t.Fatalf("accepted %s", invalid)
+		}
+	}
+	body := []byte(`{"mcpServers":{"atlas-tasker":{"command":"tracker","counter":9007199254740993}}}`)
+	merged, err := MergeJSONServer(body, "atlas-tasker", entry)
+	if err != nil || !strings.Contains(string(merged), "9007199254740993") {
+		t.Fatalf("lost custom field: %s, err %v", merged, err)
+	}
+	if _, err := MergeTOMLServer([]byte("mcp_servers = {}\n"), "atlas-tasker", []TOMLField{{Key: "command", Value: "tracker"}}); err == nil {
+		t.Fatal("accepted a new subtable for an inline TOML table")
+	}
+}
+
 func TestMergeJSONPreservesUnrelatedAndRejectsDuplicates(t *testing.T) {
 	existing := []byte(`{
   "mcpServers": {

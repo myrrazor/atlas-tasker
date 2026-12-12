@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/myrrazor/atlas-tasker/internal/integrations"
 	toml "github.com/pelletier/go-toml/v2"
 )
 
@@ -136,7 +137,7 @@ func atlasOwnedUnit(path, binary string) bool {
 	return owned
 }
 
-func discoverClientActions(home, stateDir, binary string) []ManifestAction {
+func discoverClientActions(home, stateDir, binary string, getenv func(string) string) []ManifestAction {
 	var actions []ManifestAction
 	seen := map[string]struct{}{}
 	addAll := func(items []ManifestAction) {
@@ -155,7 +156,7 @@ func discoverClientActions(home, stateDir, binary string) []ManifestAction {
 	for _, path := range globalClientJSONPaths(home, stateDir) {
 		addAll(scanJSONConfig(path, binary))
 	}
-	for _, path := range globalClientTOMLPaths(home) {
+	for _, path := range globalClientTOMLPaths(home, getenv) {
 		addAll(scanTOMLConfig(path, binary))
 	}
 	roots := registryWorkspaceRoots(stateDir)
@@ -182,9 +183,9 @@ func globalClientJSONPaths(home, stateDir string) []string {
 	}
 }
 
-func globalClientTOMLPaths(home string) []string {
+func globalClientTOMLPaths(home string, getenv func(string) string) []string {
 	return []string{
-		filepath.Join(home, ".codex", "config.toml"),
+		filepath.Join(integrations.CodexConfigDir(home, getenv), "config.toml"),
 		filepath.Join(home, ".grok", "config.toml"),
 	}
 }

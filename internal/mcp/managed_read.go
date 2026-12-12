@@ -227,10 +227,20 @@ func boardPresentation(tc ToolContext, project string, args map[string]any) (ren
 	if err != nil {
 		return render.CompactBoard{}, nil, err
 	}
-	fullColumns := cloneBoardColumns(view.Board.Columns)
-	paged := paginateBoard(view, args, tc.Server.Options.MaxItems)
-	cursors, _ := paged["next_cursor_by_status"].(map[string]string)
-	board := render.NewCompactBoard(project, fullColumns, tc.Server.Options.MaxItems, cursors)
+	if err := validateBoardCursors(args); err != nil {
+		return render.CompactBoard{}, nil, err
+	}
+	if err := validBoardCursor(stringArg(args, "cursor")); err != nil {
+		return render.CompactBoard{}, nil, apperr.New(apperr.CodeInvalidInput, err.Error())
+	}
+	maxItems := tc.Server.Options.MaxItems
+	limit := min(intArg(args, "limit", maxItems), maxItems)
+	if limit <= 0 {
+		return render.CompactBoard{}, nil, apperr.New(apperr.CodeInvalidInput, "limit must be a positive integer")
+	}
+	board, paged := compactBoardPage(project, view.Board.Columns, args, limit, maxItems)
+	// Status already carries the compact board. Keep only its pagination metadata here.
+	delete(paged, "board")
 	return board, paged, nil
 }
 

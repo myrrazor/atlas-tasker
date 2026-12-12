@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -120,32 +121,56 @@ func (s *QueryService) AgentEligibility(ctx context.Context, ticketID string) (A
 	if err != nil {
 		return AgentEligibilityReport{}, err
 	}
+	return s.ticketEligibility(ctx, ticket, &eligibilityInputs{})
+}
+
+// eligibilityInputs belongs to a single read. Dispatch always uses fresh inputs
+// under the write lock, even if a preview was just requested.
+type eligibilityInputs struct {
+	profiles       []contracts.AgentProfile
+	activeByAgent  map[string]int
+	activeByTicket map[string][]contracts.RunSnapshot
+	dirty          *bool
+}
+
+func (s *QueryService) ticketEligibility(ctx context.Context, ticket contracts.TicketSnapshot, inputs *eligibilityInputs) (AgentEligibilityReport, error) {
+	if inputs.activeByAgent == nil {
+		profiles, err := s.Agents.ListAgents(ctx)
+		if err != nil {
+			return AgentEligibilityReport{}, err
+		}
+		runs, err := s.Runs.ListRuns(ctx, "")
+		if err != nil {
+			return AgentEligibilityReport{}, err
+		}
+		inputs.profiles = profiles
+		inputs.activeByAgent = activeRunCountsByAgent(runs)
+		inputs.activeByTicket = activeRunsByTicket(runs)
+	}
 	project, err := s.Projects.GetProject(ctx, ticket.Project)
 	if err != nil {
 		project = contracts.Project{Key: ticket.Project}
 	}
-	profiles, err := s.Agents.ListAgents(ctx)
-	if err != nil {
-		return AgentEligibilityReport{}, err
+	dirtyRepo := false
+	if dispatchRequiresCleanRepo(project) {
+		if inputs.dirty == nil {
+			dirty, err := worktreeDirtySourceRepo(ctx, SCMService{Root: s.Root})
+			if err != nil {
+				return AgentEligibilityReport{}, err
+			}
+			inputs.dirty = &dirty
+		}
+		dirtyRepo = *inputs.dirty
 	}
-	runs, err := s.Runs.ListRuns(ctx, "")
-	if err != nil {
-		return AgentEligibilityReport{}, err
-	}
-	activeCounts := activeRunCountsByAgent(runs)
-	ticketRuns, err := s.Runs.ListRuns(ctx, ticket.ID)
-	if err != nil {
-		return AgentEligibilityReport{}, err
-	}
-	hasActiveRun := activeRunCountForTicket(ticketRuns) > 0
-	dirtyRepo, err := dispatchRepoDirtyBlocker(ctx, s.Root, project)
+	hasActiveRun := len(inputs.activeByTicket[ticket.ID]) > 0
+	commonReasons, err := s.dispatchBlockers(ctx, ticket)
 	if err != nil {
 		return AgentEligibilityReport{}, err
 	}
 	evaluator := permissionEvaluator{root: s.Root, projects: s.Projects, tickets: s.Tickets, collaborators: s.Collaborators, memberships: s.Memberships, profiles: s.PermissionProfiles, agents: s.Agents, runbooks: s.Runbooks, clock: s.Clock}
-	items := make([]AgentEligibilityEntry, 0, len(profiles))
-	for _, profile := range profiles {
-		activeRuns := activeCounts[profile.AgentID]
+	items := make([]AgentEligibilityEntry, 0, len(inputs.profiles))
+	for _, profile := range inputs.profiles {
+		activeRuns := inputs.activeByAgent[profile.AgentID]
 		entry := AgentEligibilityEntry{
 			Agent:       profile,
 			Eligible:    true,
@@ -195,6 +220,10 @@ func (s *QueryService) AgentEligibility(ctx context.Context, ticketID string) (A
 			entry.ReasonCodes = append(entry.ReasonCodes, "active_run_exists")
 			entry.ReasonCodes = append(entry.ReasonCodes, "parallel_runs_disabled")
 		}
+		for _, code := range commonReasons {
+			entry.Eligible = false
+			entry.ReasonCodes = appendReasonCode(entry.ReasonCodes, code)
+		}
 		if dirtyRepo {
 			entry.Eligible = false
 			entry.ReasonCodes = append(entry.ReasonCodes, "dirty_repo")
@@ -213,7 +242,7 @@ func (s *QueryService) AgentEligibility(ctx context.Context, ticketID string) (A
 	for i := range items {
 		items[i].Rank = i + 1
 	}
-	return AgentEligibilityReport{TicketID: ticketID, GeneratedAt: s.now(), Entries: items}, nil
+	return AgentEligibilityReport{TicketID: ticket.ID, GeneratedAt: s.now(), Entries: items}, nil
 }
 
 func (s *QueryService) NotificationLog(limit int) ([]NotificationDelivery, error) {
@@ -533,11 +562,15 @@ func (s *QueryService) Queue(ctx context.Context, actor contracts.Actor) (QueueV
 	}
 	view := QueueView{Actor: actor, GeneratedAt: now, Categories: map[QueueCategory][]QueueEntry{}}
 	for _, ticket := range tickets {
+		if contracts.IsTerminalStatus(ticket.Status) {
+			continue
+		}
 		policy, err := s.EffectivePolicy(ctx, ticket)
 		if err != nil {
 			return QueueView{}, err
 		}
-		if len(policy.AllowedWorkers) > 0 && !actorInList(actor, policy.AllowedWorkers) {
+		allowed := workerAllowedByPolicy(policy, actor)
+		if !allowed && ticket.Status != contracts.StatusInReview {
 			view.Categories[QueuePolicyViolations] = append(view.Categories[QueuePolicyViolations], QueueEntry{Ticket: ticket, Reason: "actor not allowed by effective policy"})
 		}
 		entryHint := queueGitHint(repo, ticket, SCMService{Root: s.Root}.SuggestedBranch(ticket))
@@ -545,26 +578,40 @@ func (s *QueryService) Queue(ctx context.Context, actor contracts.Actor) (QueueV
 		if err != nil {
 			return QueueView{}, err
 		}
+		claimable := allowed && checkClaimAssignee(ticket, actor) == nil && len(ticket.OpenGateIDs) == 0
 		switch {
 		case ticket.Lease.Actor != "" && !ticket.Lease.ExpiresAt.IsZero() && !ticket.Lease.Active(now):
 			view.Categories[QueueStaleClaims] = append(view.Categories[QueueStaleClaims], QueueEntry{Ticket: ticket, Reason: "lease expired", GitHint: entryHint})
+		case ticket.Lease.Active(now) && ticket.Lease.Actor != actor:
+			continue
 		case ticket.Lease.Active(now) && ticket.Lease.Actor == actor:
 			view.Categories[QueueClaimedByMe] = append(view.Categories[QueueClaimedByMe], QueueEntry{Ticket: ticket, Reason: "active lease owned by actor", GitHint: entryHint})
 		case boardStatus == contracts.StatusBlocked && (ticket.Assignee == "" || ticket.Assignee == actor):
 			view.Categories[QueueBlockedForMe] = append(view.Categories[QueueBlockedForMe], QueueEntry{Ticket: ticket, Reason: "ticket is blocked", GitHint: entryHint})
-		case ticket.Status == contracts.StatusReady && (ticket.Assignee == "" || ticket.Assignee == actor):
+		case ticket.Status == contracts.StatusReady && claimable:
 			view.Categories[QueueReadyForMe] = append(view.Categories[QueueReadyForMe], QueueEntry{Ticket: ticket, Reason: "ready and assignable", GitHint: entryHint})
-		case ticket.Status == contracts.StatusBacklog && len(ticket.BlockedBy) > 0 && boardStatus != contracts.StatusBlocked && (ticket.Assignee == "" || ticket.Assignee == actor):
+		case ticket.Status == contracts.StatusBacklog && len(ticket.BlockedBy) > 0 && boardStatus != contracts.StatusBlocked && claimable:
 			// every blocker landed but nobody groomed it; for persisted backlog
 			// a non-blocked board status already means zero open blockers
 			view.Categories[QueueUnblockedForMe] = append(view.Categories[QueueUnblockedForMe], QueueEntry{Ticket: ticket, Reason: "blockers resolved; promote to ready", GitHint: entryHint})
 		case ticket.Status == contracts.StatusBacklog && ticket.Assignee == actor:
 			view.Categories[QueueAssignedBacklog] = append(view.Categories[QueueAssignedBacklog], QueueEntry{Ticket: ticket, Reason: AgentWorkReasonNotReadyStatus, GitHint: entryHint})
 		}
-		if ticket.Status == contracts.StatusInReview && (effectiveReviewer(ticket, policy) == actor || actor == contracts.Actor("human:owner")) {
+		if boardStatus != contracts.StatusInReview {
+			continue
+		}
+		if ticket.ReviewState != contracts.ReviewStateApproved && canReviewTicket(ticket, policy, actor, now) {
+			blocked, err := s.approvalBlockedByGate(ctx, ticket, policy)
+			if err != nil {
+				return QueueView{}, err
+			}
+			if blocked {
+				continue
+			}
 			view.Categories[QueueNeedsReview] = append(view.Categories[QueueNeedsReview], QueueEntry{Ticket: ticket, Reason: "waiting for review", GitHint: entryHint})
 		}
-		if policy.CompletionMode == contracts.CompletionModeDualGate && ticket.ReviewState == contracts.ReviewStateApproved {
+		if actor == "human:owner" && ticket.ReviewState == contracts.ReviewStateApproved && len(ticket.OpenGateIDs) == 0 &&
+			(policy.CompletionMode == contracts.CompletionModeDualGate || policy.CompletionMode == contracts.CompletionModeOwnerGate) {
 			view.Categories[QueueAwaitingOwner] = append(view.Categories[QueueAwaitingOwner], QueueEntry{Ticket: ticket, Reason: "approved and waiting for owner completion", GitHint: entryHint})
 		}
 	}
@@ -581,9 +628,9 @@ func queueGitHint(repo GitRepoView, ticket contracts.TicketSnapshot, suggested s
 	branch := strings.ToLower(strings.TrimSpace(repo.Branch))
 	id := strings.ToLower(ticket.ID)
 	switch {
-	case branch != "" && strings.Contains(branch, id) && repo.Dirty:
+	case branchMatchesTicket(branch, id) && repo.Dirty:
 		return "current branch matches ticket; repo has uncommitted changes"
-	case branch != "" && strings.Contains(branch, id):
+	case branchMatchesTicket(branch, id):
 		return "current branch matches ticket"
 	case repo.Dirty:
 		return fmt.Sprintf("suggested branch %s; repo has uncommitted changes", suggested)
@@ -680,11 +727,22 @@ func (s *QueryService) RunSavedView(ctx context.Context, name string, actorOverr
 	if err != nil {
 		return SavedViewResult{}, err
 	}
+	if err := validateViewScope(view); err != nil {
+		return SavedViewResult{}, err
+	}
+	// Board applies these filters in its query. Intersect the other view
+	// kinds with the same scope before returning rows to any caller.
+	project := strings.TrimSpace(view.Project)
+	outside := func(t contracts.TicketSnapshot) bool {
+		return (project != "" && t.Project != project) ||
+			(view.Assignee != "" && t.Assignee != view.Assignee) ||
+			(view.Type != "" && t.Type != view.Type)
+	}
 	result := SavedViewResult{View: view}
 	switch view.Kind {
 	case contracts.SavedViewKindBoard:
 		board, err := s.Board(ctx, contracts.BoardQueryOptions{
-			Project:  strings.TrimSpace(view.Project),
+			Project:  project,
 			Assignee: view.Assignee,
 			Type:     view.Type,
 		})
@@ -705,7 +763,7 @@ func (s *QueryService) RunSavedView(ctx context.Context, name string, actorOverr
 		if err != nil {
 			return SavedViewResult{}, err
 		}
-		result.Tickets = tickets
+		result.Tickets = slices.DeleteFunc(tickets, outside)
 	case contracts.SavedViewKindQueue:
 		actor, err := s.resolveSavedViewActor(ctx, view, actorOverride)
 		if err != nil {
@@ -717,6 +775,9 @@ func (s *QueryService) RunSavedView(ctx context.Context, name string, actorOverr
 		}
 		if len(view.Queue.Categories) > 0 {
 			queue.Categories = filterQueueView(queue.Categories, view.Queue.Categories)
+		}
+		for category, entries := range queue.Categories {
+			queue.Categories[category] = slices.DeleteFunc(entries, func(e QueueEntry) bool { return outside(e.Ticket) })
 		}
 		result.Actor = actor
 		result.Queue = &queue
@@ -732,6 +793,7 @@ func (s *QueryService) RunSavedView(ctx context.Context, name string, actorOverr
 		if len(view.Queue.Categories) > 0 {
 			next.Entries = filterNextEntries(next.Entries, view.Queue.Categories)
 		}
+		next.Entries = slices.DeleteFunc(next.Entries, func(e NextEntry) bool { return outside(e.Entry.Ticket) })
 		result.Actor = actor
 		result.Next = &next
 	default:

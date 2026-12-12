@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -61,7 +62,7 @@ type deliveryNotifier struct {
 
 func BuildNotifier(root string, cfg contracts.TrackerConfig, stderr io.Writer, resolver SubscriptionResolver) (Notifier, error) {
 	sinks := make([]deliverySink, 0, 3)
-	if cfg.Notifications.Terminal && stderr != nil {
+	if cfg.Notifications.Terminal && stderr != nil && stderr != io.Discard {
 		sinks = append(sinks, deliverySink{
 			name: "terminal",
 			deliver: func(_ context.Context, payload notificationPayload) error {
@@ -153,6 +154,14 @@ func (n deliveryNotifier) Notify(ctx context.Context, event contracts.Event) err
 	}
 	if !shouldDeliver(event.Type, audience) {
 		return nil
+	}
+	if event.Type == contracts.EventTicketScheduleTriggered {
+		fields, _ := event.Payload.(map[string]any)
+		runner, _ := fields["runner"].(contracts.Actor)
+		if strings.HasPrefix(string(runner), "human:") && !slices.Contains(audience.Recipients, runner) {
+			audience.Recipients = append(audience.Recipients, runner)
+			slices.Sort(audience.Recipients)
+		}
 	}
 	payload := notificationPayload{
 		Event:       event,

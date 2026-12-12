@@ -1,7 +1,7 @@
 package service
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -120,15 +120,17 @@ func restampLegacyEventFiles(root string) error {
 			return err
 		}
 		defer file.Close()
-		scanner := bufio.NewScanner(file)
 		lines := []string{}
-		for scanner.Scan() {
-			rawLine := strings.TrimSpace(scanner.Text())
-			if rawLine == "" {
+		for record, err := range storage.EventLines(file) {
+			if err != nil {
+				return fmt.Errorf("scan legacy event file %s: %w", path, err)
+			}
+			rawLine := bytes.TrimSpace(record)
+			if len(rawLine) == 0 {
 				continue
 			}
 			var event contracts.Event
-			if err := json.Unmarshal([]byte(rawLine), &event); err != nil {
+			if err := json.Unmarshal(rawLine, &event); err != nil {
 				return fmt.Errorf("decode legacy event in %s: %w", path, err)
 			}
 			event = contracts.NormalizeEvent(event)
@@ -140,9 +142,6 @@ func restampLegacyEventFiles(root string) error {
 				return fmt.Errorf("marshal legacy event in %s: %w", path, err)
 			}
 			lines = append(lines, string(normalized))
-		}
-		if err := scanner.Err(); err != nil {
-			return fmt.Errorf("scan legacy event file %s: %w", path, err)
 		}
 		content := ""
 		if len(lines) > 0 {
@@ -558,22 +557,24 @@ func scanEventMigrationStatus(_ context.Context, root string, _ contracts.EventL
 			return err
 		}
 		defer file.Close()
-		scanner := bufio.NewScanner(file)
 		lineNo := 0
-		for scanner.Scan() {
+		for record, err := range storage.EventLines(file) {
+			if err != nil {
+				return err
+			}
 			lineNo++
-			rawLine := strings.TrimSpace(scanner.Text())
-			if rawLine == "" {
+			rawLine := bytes.TrimSpace(record)
+			if len(rawLine) == 0 {
 				continue
 			}
 			sample := fmt.Sprintf("%s:%d", filepath.Base(path), lineNo)
 			var rawMap map[string]json.RawMessage
-			if err := json.Unmarshal([]byte(rawLine), &rawMap); err != nil {
+			if err := json.Unmarshal(rawLine, &rawMap); err != nil {
 				counter.add(MigrationStateUnknown, sample)
 				continue
 			}
 			var event contracts.Event
-			if err := json.Unmarshal([]byte(rawLine), &event); err != nil {
+			if err := json.Unmarshal(rawLine, &event); err != nil {
 				counter.add(MigrationStateUnknown, sample)
 				continue
 			}
@@ -584,7 +585,7 @@ func scanEventMigrationStatus(_ context.Context, root string, _ contracts.EventL
 			actual := strings.TrimSpace(event.EventUID)
 			counter.classifyUIDField(MigrationStateUnstamped, jsonFieldPresent(rawMap, "event_uid"), actual, contracts.CanonicalEventUID(event), sample)
 		}
-		return scanner.Err()
+		return nil
 	})
 	if err != nil && !os.IsNotExist(err) {
 		return MigrationEntityStatusView{}, err

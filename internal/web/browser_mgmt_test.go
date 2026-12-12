@@ -66,6 +66,27 @@ func TestHomeCreateBoardUnderAtlasBoards(t *testing.T) {
 	}
 }
 
+func TestHomeInitRedirectOpensWithAutoRegistrationOnOrOff(t *testing.T) {
+	for _, auto := range []bool{true, false} {
+		srv, application, _ := newHomeHarness(t)
+		if _, err := application.UpdateSettings(context.Background(), app.MachineSettingsPatch{AutoRegister: &auto}); err != nil {
+			t.Fatal(err)
+		}
+		cookie := &http.Cookie{Name: srv.sessionCookieName(), Value: "home-token"}
+		rec := homePOST(t, srv, cookie, "/actions/workspaces/init", url.Values{
+			"csrf_token": {"home-csrf"}, "root_ref": {app.BoardsRootRef}, "folder": {"widgets"},
+			"project_key": {"OPS"}, "project_name": {"Operations"},
+		})
+		if rec.Code != http.StatusSeeOther || !strings.Contains(rec.Header().Get("Location"), "/projects/OPS") {
+			t.Fatalf("auto=%v: status=%d, redirect=%s", auto, rec.Code, rec.Header().Get("Location"))
+		}
+		homeGET(t, srv, cookie, rec.Header().Get("Location"))
+		if application.Settings().AutoRegister != auto {
+			t.Fatalf("creating board changed auto-registration from %v", auto)
+		}
+	}
+}
+
 func TestHomeInitPreservesValuesOnError(t *testing.T) {
 	srv, _, _ := newHomeHarness(t)
 	cookie := &http.Cookie{Name: srv.sessionCookieName(), Value: "home-token"}

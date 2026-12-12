@@ -2,7 +2,9 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
@@ -23,11 +25,13 @@ type AutomationResult struct {
 	DryRun    bool                      `json:"dry_run"`
 	Ticket    *contracts.TicketSnapshot `json:"ticket,omitempty"`
 	EventType contracts.EventType       `json:"event_type"`
+	Error     string                    `json:"error,omitempty"`
 }
 
 type AutomationEngine struct {
 	Store    AutomationStore
 	Notifier Notifier
+	Warnings io.Writer
 }
 
 func (e AutomationEngine) ListRules() ([]contracts.AutomationRule, error) {
@@ -55,10 +59,8 @@ func (e AutomationEngine) DryRun(ctx context.Context, queries *QueryService, rul
 }
 
 func (e AutomationEngine) Run(ctx context.Context, actions *ActionService, queries *QueryService, event contracts.Event) ([]AutomationResult, error) {
-	rules, err := e.ListRules()
-	if err != nil {
-		return nil, err
-	}
+	rules, loadErr := e.ListRules()
+	failures := []error{loadErr}
 	ctx = markAutomationRuleSeen(ctx, event, "")
 	results := make([]AutomationResult, 0)
 	for _, rule := range rules {
@@ -66,19 +68,20 @@ func (e AutomationEngine) Run(ctx context.Context, actions *ActionService, queri
 			continue
 		}
 		result, err := e.evaluate(ctx, queries, rule, event, event.TicketID, false)
-		if err != nil {
-			return nil, err
-		}
-		if !result.Matched {
+		if err == nil && !result.Matched {
 			continue
 		}
-		if err := e.apply(ctx, actions, rule, event, result.Ticket); err != nil {
-			return nil, err
+		if err == nil {
+			err = e.apply(ctx, actions, rule, event, result.Ticket)
+		}
+		if err != nil {
+			result.Error = err.Error()
+			failures = append(failures, fmt.Errorf("rule %q: %w", rule.Name, err))
 		}
 		ctx = markAutomationRuleSeen(ctx, event, rule.Name)
 		results = append(results, result)
 	}
-	return results, nil
+	return results, errors.Join(failures...)
 }
 
 func (e AutomationEngine) evaluate(ctx context.Context, queries *QueryService, rule contracts.AutomationRule, event contracts.Event, ticketID string, dryRun bool) (AutomationResult, error) {
@@ -171,7 +174,7 @@ func (e AutomationEngine) apply(ctx context.Context, actions *ActionService, rul
 			}
 		case contracts.AutomationActionNotify:
 			if e.Notifier != nil {
-				_ = e.Notifier.Notify(childCtx, contracts.Event{
+				if err := e.Notifier.Notify(childCtx, contracts.Event{
 					EventID:       event.EventID,
 					Timestamp:     event.Timestamp,
 					Actor:         automationActor,
@@ -186,7 +189,9 @@ func (e AutomationEngine) apply(ctx context.Context, actions *ActionService, rul
 						Surface:          contracts.EventSurfaceAutomation,
 						RootActor:        firstActor(event.Metadata.RootActor, event.Actor),
 					},
-				})
+				}); err != nil {
+					return err
+				}
 			}
 		}
 	}

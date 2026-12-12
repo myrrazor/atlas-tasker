@@ -2,7 +2,9 @@ package web
 
 import (
 	"context"
+	"html"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -560,22 +562,22 @@ func TestDetailCommentsShowAuthorAndTime(t *testing.T) {
 	}
 }
 
-// A bare "agent:" actor (persistable through edit) must not panic the renderer.
+// A legacy "agent:" value must not panic the renderer. New writes reject it.
 func TestBoardSurvivesBarePrefixActor(t *testing.T) {
 	h := newWebHarness(t, false)
-	ctx := context.Background()
-	if _, err := h.actions.MutateTrackedTicket(ctx, h.ticketID, contracts.Actor("human:owner"), "test", "set bare actor", func(ticket *contracts.TicketSnapshot) error {
-		ticket.Assignee = contracts.Actor("agent:")
-		return nil
-	}); err != nil {
-		t.Fatalf("mutate: %v", err)
+	req := httptest.NewRequest(http.MethodGet, "/board", nil)
+	page, err := h.server.buildBoardPage(req.Context(), req)
+	if err != nil {
+		t.Fatal(err)
 	}
-	res := h.doAuthed(t, http.MethodGet, "/board", "", nil)
-	if res.code != http.StatusOK {
-		t.Fatalf("board with bare-prefix actor: status %d", res.code)
+	for _, column := range page.Columns {
+		for i := range column.Tickets {
+			column.Tickets[i].Ticket.Assignee = "agent:"
+		}
 	}
-	if !strings.Contains(res.body, "board-grid") {
-		t.Fatalf("board render truncated for bare-prefix actor:\n%s", res.body[:min(len(res.body), 400)])
+	body, err := h.server.renderFragment(req, "boardContent", page)
+	if err != nil || !strings.Contains(body, `data-assignee="agent:"`) {
+		t.Fatalf("render with legacy assignee: %v %s", err, excerpt(body, "data-assignee"))
 	}
 }
 
@@ -769,4 +771,75 @@ func excerpt(body string, needle string) string {
 	start := max(0, idx-120)
 	end := min(len(body), idx+240)
 	return body[start:end]
+}
+
+func TestPartialBulkShowsReceiptAndRetriesOnlyFailures(t *testing.T) {
+	h := newWebHarness(t, false)
+	res := h.doAuthed(t, http.MethodPost, "/actions/tickets/bulk", withCSRF(url.Values{
+		"ticket_ids": {h.ticketID + ", WEB-999"}, "kind": {"assign"}, "assignee": {"human:owner"}, "confirm": {"1"}, "reason": {"follow up"},
+	}).Encode(), formHeaders())
+	if res.code != http.StatusConflict {
+		t.Fatalf("bulk returned %d", res.code)
+	}
+	for _, want := range []string{"2 total, 1 succeeded, 1 failed", "WEB-999:", `name="ticket_ids" value="WEB-999"`, `value="follow up"`, `value="assign" selected`} {
+		if !strings.Contains(res.body, want) {
+			t.Fatalf("missing %q in %s", want, excerpt(res.body, "Bulk assign"))
+		}
+	}
+	got, err := h.actions.Tickets.GetTicket(context.Background(), h.ticketID)
+	if err != nil || got.Assignee != "human:owner" {
+		t.Fatalf("successful change missing: %v, %v", got.Assignee, err)
+	}
+}
+
+func TestBoardNavigationAndEditPreserveFilters(t *testing.T) {
+	h := newWebHarness(t, false)
+	filters := url.Values{"column": {"ready"}, "project": {"WEB"}, "priority": {"high"}, "assignee": {"human:owner"}, "reviewer": {"agent:rev"}, "label": {"data"}, "type": {"task"}, "q": {"a & b"}, "archived": {"1"}}
+	page := h.doAuthed(t, http.MethodGet, "/board?ticket="+h.ticketID+"&"+filters.Encode(), "", nil)
+	body := html.UnescapeString(page.body)
+	if got := formValueFromBody(t, body, "return_filters"); got != filters.Encode() {
+		t.Fatalf("form context %q", got)
+	}
+	filters.Set("column", "backlog")
+	if !strings.Contains(body, `href="/board?`+filters.Encode()+`"`) {
+		t.Fatalf("column link lost filters: %s", excerpt(body, "column=backlog"))
+	}
+	values := withCSRF(url.Values{"return_filters": {filters.Encode() + "&flash=old&new=1&ticket=WEB-999&csrf_token=private"}, "title": {"changed"}, "priority": {"medium"}})
+	res := h.doAuthed(t, http.MethodPost, "/actions/tickets/"+h.ticketID+"/edit", values.Encode(), formHeaders())
+	target, err := url.Parse(res.header.Get("Location"))
+	if err != nil || res.code != http.StatusSeeOther {
+		t.Fatalf("redirect: %d %v %s", res.code, err, excerpt(res.body, "alert"))
+	}
+	query := target.Query()
+	query.Del("flash")
+	filters.Set("ticket", h.ticketID)
+	if query.Encode() != filters.Encode() {
+		t.Fatalf("got %v, want %v", query, filters)
+	}
+	current, err := h.actions.Tickets.GetTicket(context.Background(), h.ticketID)
+	if err != nil || current.Priority != contracts.PriorityMedium || current.Assignee != "" {
+		t.Fatalf("filters applied to edit: %+v, %v", current, err)
+	}
+}
+
+func TestDrawerCanRequestChanges(t *testing.T) {
+	h := newWebHarness(t, false)
+	ctx := context.Background()
+	if _, err := h.actions.MoveTicket(ctx, h.ticketID, contracts.StatusInProgress, "human:owner", "begin"); err != nil {
+		t.Fatal(err)
+	}
+	ticket, err := h.actions.RequestReviewWithReviewer(ctx, h.ticketID, "human:owner", "human:owner", "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page := h.doAuthed(t, http.MethodGet, "/board?ticket="+h.ticketID, "", nil)
+	action := "/actions/tickets/" + h.ticketID + "/reject"
+	if !strings.Contains(page.body, action) {
+		t.Fatal("missing request changes")
+	}
+	res := h.doAuthed(t, http.MethodPost, action, withCSRF(url.Values{"expected_revision": {TicketRevision(ticket)}, "reason": {"needs tests"}}).Encode(), formHeaders())
+	got, err := h.actions.Tickets.GetTicket(ctx, h.ticketID)
+	if err != nil || res.code != http.StatusSeeOther || got.Status != contracts.StatusInProgress || got.ReviewState != contracts.ReviewStateChangesRequested || len(got.OpenGateIDs) > 0 {
+		t.Fatalf("return to worker: %d %+v %v", res.code, got, err)
+	}
 }
