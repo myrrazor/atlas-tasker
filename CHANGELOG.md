@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## v1.18.5 - Workflow consistency and Go toolchain security fix (2026-12-12)
+
+[Download v1.18.5 and read its verification results](https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.5).
+
+- Go toolchain moved to 1.26.12 ([#200](https://github.com/myrrazor/atlas-tasker/pull/200)). Fixes GO-2026-7052 (CVE-2026-97047), GO-2026-7051 (CVE-2026-97044), GO-2026-7049 (CVE-2026-97053), and GO-2026-7037 (CVE-2026-97048) in the standard library. CI, the release workflow, and the scheduled govulncheck workflow use this version.
+- [#199](https://github.com/myrrazor/atlas-tasker/pull/199) addresses 44 P0–P2 findings against v1.18.4, plus two follow-up fixes. A project restore merges the selected project's history and keeps other projects and tickets created since the backup. Regenerate a restore plan made before this release. In the browser, **Run due now** handles due schedules in the displayed project, or the whole workspace when the schedule view is unfiltered. A non-owner tick runs human reminders and reports each skipped agent schedule.
+- Imports and other mutations check duplicate IDs, invalid rows, missing relationship targets, and cyclic relationships before writing. Atlas bundle import keeps the destination workspace configuration. Jira CSV uses separate `Blocks` and `Blocked By` columns. Preview a pending CSV again after upgrading from a release that combined those columns.
+- Review, dispatch, and saved views match across the CLI, TUI, browser, and MCP. `ticket move` to `in_review` and `ticket request-review` release the worker lease and send one local review wakeup per gate and named agent reviewer. Named and automatic dispatch recheck blockers and agent eligibility under the write lock. `bulk --view` uses the same filters and order as running the saved view.
+- MCP `atlas.ticket.create` applies the same workspace template as `tracker ticket create`, including type, labels, reviewer, description, acceptance criteria, and policy when those fields are blank. Supply `type` unless the template defines it. With an explicit type and a missing template, Atlas keeps the name and adds a `template_not_found` warning.
+- `tracker agent pending` reports `assigned_to_other` when the ticket is assigned to a different actor.
+- `tracker init --integrations` asks in a terminal before creating the workspace or writing agent files. Selecting `none` skips client writes and still creates the board. A conflicting custom client entry is preserved and reported. `tracker uninstall` removes a default Grok CLI `atlas-tasker` entry in `~/.grok/config.toml` when the only extra field is `enabled = true`, and keeps entries with a real customization such as `enabled = false`, `env`, `cwd`, or `url`.
+- A dependency cycle is a `conflict`: the CLI exits 4, MCP returns `conflict`, and the web board returns HTTP 409.
+- Docs, site and plugin pins moved to v1.18.5. The `tracker version --json` samples on the CLI page and the JSON and exit codes page match a linux/amd64 binary built with the release workflow's flags on Go 1.26.12 (`go1.26.12`, platform `linux/amd64`, keys in the binary's alphabetical order, version stamped `v1.18.5`).
+
 ## v1.18.4 - Go toolchain security fix (2026-12-03)
 
 [Download v1.18.4 and read its verification results](https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.4).
