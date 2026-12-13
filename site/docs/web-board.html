@@ -151,7 +151,7 @@ tracker web open                              <span class="c"># reopen the last 
         <p>The board lives at <code>/board</code>; the same server renders three more pages:</p>
         <ul>
           <li><code>/</code> is a welcome dashboard: per-project status rollups, blockers, a recent-activity feed, links into each project's board, and project creation when the server is not read-only.</li>
-          <li><code>/schedule</code> is a week-view workspace for one-time scheduled tickets. New or replacement times must be strictly in the future; an existing schedule can become overdue normally. Pick a runner and a time, browse the week, and "Run due now" triggers everything that is due: human runners get a reminder, agent runners get an Atlas wakeup. Same data as <code>tracker schedule</code> on the CLI.</li>
+          <li><code>/schedule</code> is a week-view workspace for one-time scheduled tickets. New or replacement times must be strictly in the future; an existing schedule can become overdue normally. Pick a runner and a time, browse the week, and "Run due now" handles due work in the displayed project, or the whole workspace when the schedule view is unfiltered. Human runners get a reminder. Agent runners get an Atlas wakeup, and only <code>human:owner</code> can trigger those. Same data as <code>tracker schedule</code> on the CLI. A dependency cycle from the ticket drawer is a conflict and returns HTTP 409.</li>
           <li><code>/settings</code> is read-only. It shows the workspace, host, actor, owner name, language, and agent colors the server is running with; changing them still happens through <code>tracker config</code>.</li>
         </ul>
 

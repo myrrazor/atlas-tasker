@@ -116,13 +116,13 @@
           <div class="snippet-title"><span>a typical envelope</span><button class="copy-button" type="button" data-copy="jc-envelope" aria-label="Copy envelope example">Copy</button></div>
           <pre id="jc-envelope">$ tracker version --json
 {
-  "build_date": "2026-12-03T06:10:38Z",
-  "commit": "958b6a5aad943a1b0a947b535840023fc509ac94",
+  "build_date": "2026-12-13T00:26:51Z",
+  "commit": "11a9c9f4ab75060958a221f551a0b48e1d9e8bd0",
   "format_version": "v1",
-  "go_version": "go1.26.11",
+  "go_version": "go1.26.12",
   "kind": "tracker_version",
   "platform": "linux/amd64",
-  "version": "v1.18.4"
+  "version": "v1.18.5"
 }</pre>
         </div>
         <p>List commands share a common shape with <code>kind</code>, <code>generated_at</code>, and <code>items</code>, and useful fields are flattened onto each item so <code>items[0].public_key_id</code> style access works without digging.</p>
@@ -150,7 +150,7 @@
               <tr><td><code>1</code></td><td>internal</td><td>A real bug, or a missing required flag.</td></tr>
               <tr><td><code>2</code></td><td>invalid_input</td><td>Bad status, type, priority, or actor. Malformed query. A bare <code>agent:</code> actor.</td></tr>
               <tr><td><code>3</code></td><td>not_found</td><td>No such ticket, project, agent, or view. Also the classic symptom of an MCP server missing <code>--workspace</code>.</td></tr>
-              <tr><td><code>4</code></td><td>conflict</td><td>Forbidden status transition, ticket already claimed, resource already exists. The workflow saying no, as designed.</td></tr>
+              <tr><td><code>4</code></td><td>conflict</td><td>Forbidden status transition, ticket already claimed, resource already exists, or a dependency cycle. The web board returns the same conflict as HTTP 409. The workflow saying no, as designed.</td></tr>
               <tr><td><code>5</code></td><td>permission_denied</td><td>Policy, separation of duties, or the wrong reviewer.</td></tr>
               <tr><td><code>6</code></td><td>busy</td><td>Another writer holds the workspace lock. Waiting a few seconds and retrying is legitimate.</td></tr>
               <tr><td><code>7</code></td><td>repair_needed</td><td>The index is unreadable, a ticket file is damaged (named in the message), or read-only <code>doctor</code> found it stale against the sources. Run <code>tracker doctor --repair</code>, which also restores a damaged ticket from the event log; <code>tracker reindex</code> rebuilds an unreadable index but does not repair a damaged ticket. A merely missing or stale index heals itself on the next command. <code>tracker board</code> and <code>tracker search</code> still exit 0 while a ticket file is damaged; they read the projection and do not scan ticket markdown.</td></tr>
@@ -159,7 +159,7 @@
         </div>
 
         <h2>Automation stays non-interactive</h2>
-        <p>Only setup paths prompt: ordinary <code>tracker init</code> configures detected agents without a picker; <code>tracker init --integrations</code> and bare <code>tracker integrations install</code> open the picker in a TTY. JSON mode, non-TTY execution, explicit <code>--targets</code>, and <code>tracker init --skip-integrations</code> avoid prompts. Other missing required flags fail immediately naming the flag, for example <code>required flag(s) "body" not set</code>. A command waiting for the workspace write lock ends in exit 6.</p>
+        <p>Only setup paths prompt: ordinary <code>tracker init</code> configures detected agents without a picker. <code>tracker init --integrations</code> asks in a terminal before creating the workspace or writing agent files. Choosing <code>none</code> skips client writes and still creates the board. A conflicting custom client entry is preserved and reported. Bare <code>tracker integrations install</code> opens the same picker in a TTY. JSON mode, non-TTY execution, explicit <code>--targets</code>, and <code>tracker init --skip-integrations</code> avoid prompts. Other missing required flags fail immediately naming the flag, for example <code>required flag(s) "body" not set</code>. A command waiting for the workspace write lock ends in exit 6.</p>
 
         <h2>Pending reason codes</h2>
         <p><code>tracker agent pending --json</code> explains blocked work with stable codes, so agents branch instead of guessing:</p>
@@ -174,6 +174,7 @@
               <tr><td><code>waiting_for_owner</code></td><td>An owner gate needs a human.</td></tr>
               <tr><td><code>not_ready_status</code></td><td>The ticket is not in a state this actor can act on: usually backlog that never had blockers, or someone else's <code>in_progress</code> work. A backlog ticket whose blockers are all <code>done</code> is not pending; it appears under <code>available</code> as action <code>promote</code>.</td></tr>
               <tr><td><code>claimed_by_other</code></td><td>Another actor holds the lease.</td></tr>
+              <tr><td><code>assigned_to_other</code></td><td>The ticket is assigned to a different actor, so this agent cannot claim it.</td></tr>
               <tr><td><code>policy_blocked</code></td><td>A permission profile or governance policy says no.</td></tr>
               <tr><td><code>agent_at_capacity</code></td><td>The agent already holds its maximum active work.</td></tr>
               <tr><td><code>missing_capability</code></td><td>The ticket needs a capability this agent does not have.</td></tr>

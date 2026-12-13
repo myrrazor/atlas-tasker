@@ -74,13 +74,25 @@
     </header>
     <div class="legal-content">
       <section class="shell">
+        <h2>v1.18.5 — Workflow consistency and Go toolchain security fix</h2>
+        <ul>
+          <li>Go toolchain moved to 1.26.12 to fix GO-2026-7052 (CVE-2026-97047), GO-2026-7051 (CVE-2026-97044), GO-2026-7049 (CVE-2026-97053), and GO-2026-7037 (CVE-2026-97048).</li>
+          <li>A project restore keeps other projects and later tickets. Browser <strong>Run due now</strong> stays on the displayed project unless the schedule view is unfiltered. Imports reject duplicate IDs, bad rows, missing targets, and dependency cycles before writing. Jira CSV uses separate <code>Blocks</code> and <code>Blocked By</code> columns.</li>
+          <li>Review, dispatch, and saved views match across the CLI, TUI, browser, and MCP. Moving to <code>in_review</code> releases the worker lease and sends one local review wakeup to a named agent reviewer. A dependency cycle is a conflict: CLI exit 4, MCP <code>conflict</code>, web HTTP 409.</li>
+          <li>MCP <code>atlas.ticket.create</code> applies workspace ticket templates. A missing template with an explicit type returns a <code>template_not_found</code> warning. <code>tracker agent pending</code> adds the reason code <code>assigned_to_other</code>.</li>
+          <li><code>tracker init --integrations</code> asks before any writes. Choosing none still creates the board, and a custom client entry is preserved. <code>tracker uninstall</code> removes a default Grok CLI entry whose only extra field is <code>enabled = true</code>, and keeps real customizations.</li>
+          <li>Docs, site and plugin pins moved to v1.18.5.</li>
+        </ul>
+        <p><a href="https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.5">Download v1.18.5 and read its verification results</a>. The installer selects this stable release.</p>
+      </section>
+      <section class="shell">
         <h2>v1.18.4 — Go toolchain security fix</h2>
         <ul>
           <li>Go toolchain moved to 1.26.11 to fix GO-2026-6859.</li>
           <li><code>golang.org/x/net</code> moved to v0.62.0 to fix GO-2026-6866 and GO-2026-6860.</li>
           <li>Docs, site and plugin pins moved to v1.18.4.</li>
         </ul>
-        <p><a href="https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.4">Download v1.18.4 and read its verification results</a>. The installer selects this stable release.</p>
+        <p><a href="https://github.com/myrrazor/atlas-tasker/releases/tag/v1.18.4">Download v1.18.4 and read its verification results</a>.</p>
       </section>
       <section class="shell">
         <h2>v1.18.3 — TUI live-board and release rehearsal fixes</h2>

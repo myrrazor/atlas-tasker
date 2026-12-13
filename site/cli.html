@@ -167,13 +167,13 @@
         <div class="snippet-title"><span>success: one envelope on stdout</span><button class="copy-button" type="button" data-copy="json-ok" aria-label="Copy JSON example">Copy</button></div>
         <pre id="json-ok">$ tracker version --json
 {
-  "build_date": "2026-12-03T06:10:38Z",
-  "commit": "958b6a5aad943a1b0a947b535840023fc509ac94",
+  "build_date": "2026-12-13T00:26:51Z",
+  "commit": "11a9c9f4ab75060958a221f551a0b48e1d9e8bd0",
   "format_version": "v1",
-  "go_version": "go1.26.11",
+  "go_version": "go1.26.12",
   "kind": "tracker_version",
   "platform": "linux/amd64",
-  "version": "v1.18.4"
+  "version": "v1.18.5"
 }</pre>
       </div>
       <div class="code-block">
@@ -203,14 +203,14 @@
             <tr><td><code>1</code></td><td>internal</td><td>A real bug, or a missing required flag.</td></tr>
             <tr><td><code>2</code></td><td>invalid_input</td><td>Bad status, type, priority, or actor. Malformed query.</td></tr>
             <tr><td><code>3</code></td><td>not_found</td><td>No such ticket, project, agent, or view.</td></tr>
-            <tr><td><code>4</code></td><td>conflict</td><td>Forbidden transition, ticket already claimed, already exists.</td></tr>
+            <tr><td><code>4</code></td><td>conflict</td><td>Forbidden transition, ticket already claimed, already exists, or a dependency cycle.</td></tr>
             <tr><td><code>5</code></td><td>permission_denied</td><td>Policy, separation of duties, or the wrong reviewer.</td></tr>
             <tr><td><code>6</code></td><td>busy</td><td>Another writer holds the workspace lock.</td></tr>
             <tr><td><code>7</code></td><td>repair_needed</td><td>Index is unreadable, or <code>doctor</code> found it stale. Run <code>tracker doctor --repair</code> or <code>tracker reindex</code>.</td></tr>
           </tbody>
         </table>
       </div>
-      <p class="section-note">Nothing ever prompts. A missing required flag fails immediately naming the flag instead of waiting on stdin, which is exactly what you want under automation.</p>
+      <p class="section-note">Ordinary commands do not prompt. <code>tracker init --integrations</code> asks in a terminal before creating the workspace; <code>none</code> skips client writes and still creates the board, and a custom client entry is preserved. A missing required flag fails immediately naming the flag instead of waiting on stdin.</p>
     </section>
 
     <section class="page-section shell" aria-labelledby="loop-title">
@@ -239,7 +239,7 @@ tracker ticket request-review APP-12 --actor agent:builder-1 --reason "ready for
 tracker ticket approve APP-12 --actor agent:reviewer-1 --reason "review passed"
 </pre>
       </div>
-      <p class="section-note">Statuses move through backlog, ready, in progress, in review, done, and canceled, with blocked as the exception lane. Review and done are reached through <code>request-review</code>, <code>approve</code>, or <code>complete</code> because those commands also run the completion policy and gates. Under <code>review_gate</code>, approval itself finishes the ticket; <code>complete</code> cannot skip review. The details live in <a class="text-link" style="display:inline" href="docs/tickets-and-workflow.html">tickets and workflow</a>.</p>
+      <p class="section-note">Statuses move through backlog, ready, in progress, in review, done, and canceled, with blocked as the exception lane. Review and done are reached through <code>request-review</code>, <code>approve</code>, or <code>complete</code> because those commands also run the completion policy and gates. Moving to <code>in_review</code> releases the worker lease and sends one local wakeup to a named agent reviewer. Under <code>review_gate</code>, approval itself finishes the ticket; <code>complete</code> cannot skip review. The details live in <a class="text-link" style="display:inline" href="docs/tickets-and-workflow.html">tickets and workflow</a>.</p>
     </section>
 
     <section class="support-section shell" aria-labelledby="cli-next-title">
