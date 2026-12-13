@@ -3,6 +3,15 @@ set -eu
 
 ROOT_DIR="$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)"
 
+# The installer records ownership and init uses machine-wide settings. Keep
+# both inside a disposable home, even when run from an interactive terminal.
+if [ "${1:-}" != "--isolated" ]; then
+  GOCACHE="${GOCACHE:-$(go env GOCACHE)}"
+  GOMODCACHE="${GOMODCACHE:-$(go env GOMODCACHE)}"
+  export GOCACHE GOMODCACHE SKIP_INTEGRATIONS=1
+  exec python3 "$ROOT_DIR/scripts/atlas_test_env.py" sh "$0" --isolated
+fi
+
 # Accept only vMAJOR.MINOR.PATCH. Pre-release tags such as v1.2.3-rc1 do not match.
 release_tag_ok() {
   tag="$1"

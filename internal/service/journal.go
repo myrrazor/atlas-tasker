@@ -241,6 +241,10 @@ const (
 // different event at that id, or a log that is already past it, is a
 // collision that a plain append would reject.
 func journalEventState(ctx context.Context, log contracts.EventLog, event contracts.Event) (journalEventPresence, error) {
+	// An older journal can lack an explicit UID. Derive it from the event
+	// before comparing so a different update with the same number cannot
+	// mask a missing write after a restore.
+	event = contracts.NormalizeEvent(event)
 	all, err := log.StreamEvents(ctx, event.Project, 0)
 	if err != nil {
 		return journalEventMissing, err
@@ -250,10 +254,7 @@ func journalEventState(ctx context.Context, log contracts.EventLog, event contra
 		if existing.Project != event.Project {
 			continue
 		}
-		if event.EventUID != "" && existing.EventUID == event.EventUID {
-			return journalEventLanded, nil
-		}
-		if existing.EventID == event.EventID && (event.EventUID == "" || existing.EventUID == "") {
+		if contracts.NormalizeEvent(existing).EventUID == event.EventUID {
 			return journalEventLanded, nil
 		}
 		if existing.EventID > maxID {

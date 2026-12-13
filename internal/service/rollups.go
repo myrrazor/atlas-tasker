@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
 )
@@ -60,16 +61,32 @@ func (s *QueryService) RecentEvents(ctx context.Context, limit int) ([]contracts
 	if limit > maxRecentEvents {
 		limit = maxRecentEvents
 	}
+	events, err := s.ticketEvents(ctx, "", true)
+	if len(events) > limit {
+		events = events[:limit]
+	}
+	return events, err
+}
+
+// TicketActivity returns all ticket events in the requested scope, newest first.
+// Unlike the welcome summary, paged readers need the complete ordered sequence.
+func (s *QueryService) TicketActivity(ctx context.Context, project string) ([]contracts.Event, error) {
+	return s.ticketEvents(ctx, strings.TrimSpace(project), false)
+}
+
+func (s *QueryService) ticketEvents(ctx context.Context, key string, welcomeOnly bool) ([]contracts.Event, error) {
 	projects, err := s.Projects.ListProjects(ctx)
 	if err != nil {
 		return nil, err
 	}
-
 	// JSONL has no cross-project index yet. Cache each stream for this request
 	// so the full scan happens at most once per project while we build the feed.
 	eventsByProject := make(map[string][]contracts.Event, len(projects))
-	events := make([]contracts.Event, 0, limit)
+	events := []contracts.Event{}
 	for _, project := range projects {
+		if key != "" && !strings.EqualFold(project.Key, key) {
+			continue
+		}
 		projectEvents, ok := eventsByProject[project.Key]
 		if !ok {
 			projectEvents, err = s.Events.StreamEvents(ctx, project.Key, 0)
@@ -79,7 +96,7 @@ func (s *QueryService) RecentEvents(ctx context.Context, limit int) ([]contracts
 			eventsByProject[project.Key] = projectEvents
 		}
 		for _, event := range projectEvents {
-			if isWelcomeEvent(event.Type) {
+			if (welcomeOnly && isWelcomeEvent(event.Type)) || (!welcomeOnly && event.TicketID != "") {
 				events = append(events, event)
 			}
 		}
@@ -97,9 +114,6 @@ func (s *QueryService) RecentEvents(ctx context.Context, limit int) ([]contracts
 		}
 		return events[i].Timestamp.After(events[j].Timestamp)
 	})
-	if len(events) > limit {
-		events = events[:limit]
-	}
 	return events, nil
 }
 

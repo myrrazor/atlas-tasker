@@ -71,7 +71,7 @@ func PlanUninstall(ctx context.Context, opts Options) (Plan, error) {
 
 	home := homeOf(opts)
 	goos := goosOf(opts)
-	actions := mergeActions(manifest.Actions, discoverUnitActions(home, goos, receipt.BinaryPath), discoverClientActions(home, stateDir, receipt.BinaryPath))
+	actions := mergeActions(manifest.Actions, discoverUnitActions(home, goos, receipt.BinaryPath), discoverClientActions(home, stateDir, receipt.BinaryPath, getenvFn(opts)))
 	for _, action := range actions {
 		if err := validateManifestAction(action, receipt); err != nil {
 			plan.Notes = append(plan.Notes, "skipped "+action.ID+": "+err.Error())

@@ -88,9 +88,10 @@ func TestExpiredClaimCanBeSweptAndReclaimed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load claimed ticket: %v", err)
 	}
-	ticket.Lease.ExpiresAt = time.Now().UTC().Add(-2 * time.Hour)
-	ticket.Lease.LastHeartbeatAt = ticket.Lease.ExpiresAt
-	ticket.UpdatedAt = time.Now().UTC().Add(-2 * time.Hour)
+	ticket.Lease.AcquiredAt = time.Now().UTC().Add(-3 * time.Hour)
+	ticket.Lease.ExpiresAt = ticket.Lease.AcquiredAt.Add(time.Hour)
+	ticket.Lease.LastHeartbeatAt = ticket.Lease.AcquiredAt
+	ticket.UpdatedAt = ticket.Lease.LastHeartbeatAt
 	if err := store.UpdateTicket(context.Background(), ticket); err != nil {
 		t.Fatalf("persist expired lease: %v", err)
 	}
@@ -820,8 +821,8 @@ func TestLongSessionSoakKeepsReadSurfacesConsistent(t *testing.T) {
 	next := must("next", "--actor", "agent:builder-1", "--json")
 	board := must("board", "--json")
 	for _, id := range []string{"APP-2", "APP-4", "APP-6"} {
-		if !strings.Contains(queue, id) || !strings.Contains(next, id) {
-			t.Fatalf("expected approved dual-gate tickets to remain in awaiting_owner surfaces\nqueue=%s\nnext=%s", queue, next)
+		if strings.Contains(queue, id) || strings.Contains(next, id) {
+			t.Fatalf("completed dual-gate ticket still in personal queue\nqueue=%s\nnext=%s", queue, next)
 		}
 		if !strings.Contains(board, id) {
 			t.Fatalf("expected board to retain completed ticket %s: %s", id, board)
@@ -835,8 +836,8 @@ func TestLongSessionSoakKeepsReadSurfacesConsistent(t *testing.T) {
 	must("reindex")
 	postReindexQueue := must("queue", "--actor", "agent:builder-1", "--json")
 	for _, id := range []string{"APP-2", "APP-4", "APP-6"} {
-		if !strings.Contains(postReindexQueue, id) {
-			t.Fatalf("expected awaiting_owner queue entries to survive reindex: %s", postReindexQueue)
+		if strings.Contains(postReindexQueue, id) {
+			t.Fatalf("completed dual-gate ticket returned to queue after reindex: %s", postReindexQueue)
 		}
 	}
 	postReindexBoard := must("board", "--json")

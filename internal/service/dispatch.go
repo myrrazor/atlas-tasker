@@ -14,21 +14,17 @@ func (s *QueryService) DispatchSuggest(ctx context.Context, ticketID string) (Di
 	if err != nil {
 		return DispatchSuggestion{}, err
 	}
-	report, err := s.AgentEligibility(ctx, ticketID)
-	if err != nil {
-		return DispatchSuggestion{}, err
-	}
-	commonReasons, err := s.dispatchBlockers(ctx, ticket)
+	return s.dispatchSuggestion(ctx, ticket, &eligibilityInputs{})
+}
+
+func (s *QueryService) dispatchSuggestion(ctx context.Context, ticket contracts.TicketSnapshot, inputs *eligibilityInputs) (DispatchSuggestion, error) {
+	report, err := s.ticketEligibility(ctx, ticket, inputs)
 	if err != nil {
 		return DispatchSuggestion{}, err
 	}
 	eligibleCount := 0
 	autoRoute := ""
 	for i := range report.Entries {
-		for _, code := range commonReasons {
-			report.Entries[i].Eligible = false
-			report.Entries[i].ReasonCodes = appendReasonCode(report.Entries[i].ReasonCodes, code)
-		}
 		if report.Entries[i].Eligible {
 			eligibleCount++
 			autoRoute = report.Entries[i].Agent.AgentID
@@ -46,11 +42,12 @@ func (s *QueryService) DispatchQueue(ctx context.Context) (DispatchQueueView, er
 		return DispatchQueueView{}, err
 	}
 	entries := make([]DispatchQueueEntry, 0, len(tickets))
+	inputs := &eligibilityInputs{}
 	for _, ticket := range tickets {
 		if ticket.Archived || ticket.Status == contracts.StatusDone || ticket.Status == contracts.StatusCanceled {
 			continue
 		}
-		suggestion, err := s.DispatchSuggest(ctx, ticket.ID)
+		suggestion, err := s.dispatchSuggestion(ctx, ticket, inputs)
 		if err != nil {
 			return DispatchQueueView{}, err
 		}

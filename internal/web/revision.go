@@ -19,29 +19,28 @@ import (
 // optimistic-concurrency token. Identity plus the fields a human or agent
 // actually edits — not request-only viewmodel chrome.
 type ticketRevisionMaterial struct {
-	ID                 string   `json:"id"`
-	TicketUID          string   `json:"ticket_uid,omitempty"`
-	Project            string   `json:"project"`
-	Title              string   `json:"title"`
-	Type               string   `json:"type"`
-	Status             string   `json:"status"`
-	Priority           string   `json:"priority"`
-	Parent             string   `json:"parent,omitempty"`
-	Labels             []string `json:"labels,omitempty"`
-	Assignee           string   `json:"assignee,omitempty"`
-	Reviewer           string   `json:"reviewer,omitempty"`
-	BlockedBy          []string `json:"blocked_by,omitempty"`
-	Blocks             []string `json:"blocks,omitempty"`
-	UpdatedAt          string   `json:"updated_at"`
-	Archived           bool     `json:"archived,omitempty"`
-	ReviewState        string   `json:"review_state,omitempty"`
-	Summary            string   `json:"summary,omitempty"`
-	Description        string   `json:"description,omitempty"`
-	AcceptanceCriteria []string `json:"acceptance_criteria,omitempty"`
-	Notes              string   `json:"notes,omitempty"`
-	LatestRunID        string   `json:"latest_run_id,omitempty"`
-	ScheduleAt         string   `json:"schedule_at,omitempty"`
-	ScheduleRunner     string   `json:"schedule_runner,omitempty"`
+	ID                 string                    `json:"id"`
+	TicketUID          string                    `json:"ticket_uid,omitempty"`
+	Project            string                    `json:"project"`
+	Title              string                    `json:"title"`
+	Type               string                    `json:"type"`
+	Status             string                    `json:"status"`
+	Priority           string                    `json:"priority"`
+	Parent             string                    `json:"parent,omitempty"`
+	Labels             []string                  `json:"labels,omitempty"`
+	Assignee           string                    `json:"assignee,omitempty"`
+	Reviewer           string                    `json:"reviewer,omitempty"`
+	BlockedBy          []string                  `json:"blocked_by,omitempty"`
+	Blocks             []string                  `json:"blocks,omitempty"`
+	UpdatedAt          string                    `json:"updated_at"`
+	Archived           bool                      `json:"archived,omitempty"`
+	ReviewState        string                    `json:"review_state,omitempty"`
+	Summary            string                    `json:"summary,omitempty"`
+	Description        string                    `json:"description,omitempty"`
+	AcceptanceCriteria []string                  `json:"acceptance_criteria,omitempty"`
+	Notes              string                    `json:"notes,omitempty"`
+	LatestRunID        string                    `json:"latest_run_id,omitempty"`
+	Schedule           *contracts.TicketSchedule `json:"schedule,omitempty"`
 }
 
 func TicketRevision(ticket contracts.TicketSnapshot) string {
@@ -68,10 +67,7 @@ func TicketRevision(ticket contracts.TicketSnapshot) string {
 		Notes:              ticket.Notes,
 		LatestRunID:        ticket.LatestRunID,
 	}
-	if ticket.Schedule != nil {
-		material.ScheduleAt = ticket.Schedule.At.UTC().Format(time.RFC3339Nano)
-		material.ScheduleRunner = string(ticket.Schedule.CreatedBy)
-	}
+	material.Schedule = ticket.Schedule
 	raw, err := json.Marshal(material)
 	if err != nil {
 		return ""
@@ -137,6 +133,9 @@ func (s *Server) matchTicketRevision(ctx context.Context, ticketID, expected str
 	}
 	got := TicketRevision(current)
 	if got != expected {
+		if current.Schedule != nil {
+			return errRevisionConflict("ticket was updated. Current schedule is " + current.Schedule.At.In(s.location()).Format("2006-01-02 15:04 MST") + ". Reload before retrying.")
+		}
 		return errRevisionConflict("ticket was updated; reload and retry")
 	}
 	return nil

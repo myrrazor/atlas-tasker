@@ -67,9 +67,29 @@ type BoardPage struct {
 	LiveStamp     string                `json:"-"`
 }
 
-// CloseBoardPath is the board URL with the open ticket dropped and the
-// filters kept. Esc and the drawer close link both use it.
-func (p BoardPage) CloseBoardPath() string {
+func boardFilters(query url.Values, defaultProject string) BoardPage {
+	activeColumn := contracts.Status(strings.TrimSpace(query.Get("column")))
+	columnExplicit := activeColumn.IsValid()
+	if !columnExplicit {
+		activeColumn = contracts.StatusReady
+	}
+	return BoardPage{
+		Project:         firstNonEmpty(query.Get("project"), defaultProject),
+		ProjectExplicit: strings.TrimSpace(query.Get("project")) != "",
+		View:            strings.TrimSpace(query.Get("view")),
+		Query:           strings.TrimSpace(query.Get("q")),
+		Assignee:        strings.TrimSpace(query.Get("assignee")),
+		Reviewer:        strings.TrimSpace(query.Get("reviewer")),
+		Label:           strings.TrimSpace(query.Get("label")),
+		Priority:        strings.TrimSpace(query.Get("priority")),
+		Type:            strings.TrimSpace(query.Get("type")),
+		ActiveColumn:    activeColumn,
+		ColumnExplicit:  columnExplicit,
+		ShowArchived:    query.Get("archived") == "1",
+	}
+}
+
+func (p BoardPage) FilterValues() url.Values {
 	q := url.Values{}
 	if p.ProjectExplicit && strings.TrimSpace(p.Project) != "" {
 		q.Set("project", p.Project)
@@ -93,7 +113,19 @@ func (p BoardPage) CloseBoardPath() string {
 	if p.ShowArchived {
 		q.Set("archived", "1")
 	}
-	encoded := q.Encode()
+	return q
+}
+
+func (p BoardPage) ColumnPath(status contracts.Status) string {
+	q := p.FilterValues()
+	q.Set("column", string(status))
+	return p.BoardPath + "?" + q.Encode()
+}
+
+// CloseBoardPath is the board URL with the open ticket dropped and the
+// filters kept. Esc and the drawer close link both use it.
+func (p BoardPage) CloseBoardPath() string {
+	encoded := p.FilterValues().Encode()
 	if encoded == "" {
 		return p.BoardPath
 	}
@@ -203,6 +235,15 @@ type TicketCard struct {
 	AgentName         string           `json:"-"`
 	AgentColorClass   string           `json:"-"`
 	BoardPath         string           `json:"-"`
+	FilterQuery       string           `json:"-"`
+}
+
+func (c TicketCard) Href() string {
+	href := c.BoardPath + "?ticket=" + url.QueryEscape(c.Ticket.ID)
+	if c.FilterQuery != "" {
+		href += "&" + c.FilterQuery
+	}
+	return href
 }
 
 type TicketDetail struct {
@@ -212,6 +253,7 @@ type TicketDetail struct {
 	CheckCount      int
 	ScheduleAtInput string
 	ScheduleAtLabel string
+	ScheduleRunner  contracts.Actor
 }
 
 var boardStatuses = []contracts.Status{
@@ -226,44 +268,16 @@ var boardStatuses = []contracts.Status{
 
 func (s *Server) buildBoardPage(ctx context.Context, r *http.Request) (BoardPage, error) {
 	query := r.URL.Query()
-	activeColumn := contracts.Status(strings.TrimSpace(query.Get("column")))
-	columnExplicit := activeColumn.IsValid()
-	if !columnExplicit {
-		activeColumn = contracts.StatusReady
-	}
-	home, boardPath, schedule, newTicket, prefix := s.navPaths()
-	page := BoardPage{
-		Page:            "board",
-		Workspace:       s.cfg.Workspace,
-		DisplayName:     firstNonEmpty(s.cfg.DisplayName, s.cfg.Workspace),
-		Host:            s.cfg.Host,
-		Actor:           s.cfg.Actor,
-		ReadOnly:        s.cfg.ReadOnly,
-		BoardPath:       boardPath,
-		ActionPrefix:    prefix,
-		HomePath:        home,
-		SchedulePath:    schedule,
-		NewTicketPath:   newTicket,
-		WorkspaceID:     s.cfg.Workspace,
-		Project:         firstNonEmpty(query.Get("project"), s.cfg.Project),
-		ProjectExplicit: strings.TrimSpace(query.Get("project")) != "",
-		View:            strings.TrimSpace(query.Get("view")),
-		Query:           strings.TrimSpace(query.Get("q")),
-		Assignee:        strings.TrimSpace(query.Get("assignee")),
-		Reviewer:        strings.TrimSpace(query.Get("reviewer")),
-		Label:           strings.TrimSpace(query.Get("label")),
-		Priority:        strings.TrimSpace(query.Get("priority")),
-		Type:            strings.TrimSpace(query.Get("type")),
-		ActiveColumn:    activeColumn,
-		ColumnExplicit:  columnExplicit,
-		CSRFToken:       s.csrfToken(),
-		Flash:           strings.TrimSpace(query.Get("flash")),
-		Error:           strings.TrimSpace(query.Get("error_flash")),
-		ShowNew:         query.Get("new") == "1",
-		ShowArchived:    query.Get("archived") == "1",
-		LocationName:    locationName(s.location(), s.cfg.Clock()),
-		SubmitID:        randomToken(),
-	}
+	page := boardFilters(query, s.cfg.Project)
+	page.HomePath, page.BoardPath, page.SchedulePath, page.NewTicketPath, page.ActionPrefix = s.navPaths()
+	page.Page = "board"
+	page.Workspace, page.WorkspaceID = s.cfg.Workspace, s.cfg.Workspace
+	page.DisplayName = firstNonEmpty(s.cfg.DisplayName, s.cfg.Workspace)
+	page.Host, page.Actor, page.ReadOnly = s.cfg.Host, s.cfg.Actor, s.cfg.ReadOnly
+	page.CSRFToken, page.SubmitID = s.csrfToken(), randomToken()
+	page.Flash, page.Error = strings.TrimSpace(query.Get("flash")), strings.TrimSpace(query.Get("error_flash"))
+	page.ShowNew = query.Get("new") == "1"
+	page.LocationName = locationName(s.location(), s.cfg.Clock())
 	if page.ProjectExplicit && page.Project != "" && s.queries != nil && s.queries.Projects != nil {
 		if canon, ok := s.canonicalProject(ctx, page.Project); ok {
 			page.Project = canon
@@ -283,9 +297,9 @@ func (s *Server) buildBoardPage(ctx context.Context, r *http.Request) (BoardPage
 		return page, err
 	}
 	page.Columns = s.columnsFromBoard(ctx, board, page, cfg.Web.AgentColors)
-	if page.ProjectExplicit && page.Project != "" {
-		page.NewTicketPath = boardPath + "?new=1&project=" + url.QueryEscape(page.Project)
-	}
+	newTicket := page.FilterValues()
+	newTicket.Set("new", "1")
+	page.NewTicketPath = page.BoardPath + "?" + newTicket.Encode()
 	if s.queries != nil {
 		if projects, err := s.queries.Projects.ListProjects(ctx); err == nil {
 			page.Projects = projects
@@ -540,6 +554,7 @@ func (s *Server) archivedCards(ctx context.Context, page BoardPage, agentColors 
 			AgentName:         agentName,
 			AgentColorClass:   colorClass,
 			BoardPath:         page.BoardPath,
+			FilterQuery:       page.FilterValues().Encode(),
 		})
 	}
 	return out
@@ -602,6 +617,7 @@ func (s *Server) columnsFromBoard(ctx context.Context, board contracts.BoardView
 				AgentName:         agentName,
 				AgentColorClass:   colorClass,
 				BoardPath:         page.BoardPath,
+				FilterQuery:       page.FilterValues().Encode(),
 			})
 		}
 		columns = append(columns, BoardColumn{
@@ -652,6 +668,15 @@ func (s *Server) ticketDetail(ctx context.Context, ticketID string) (TicketDetai
 		local := view.Ticket.Schedule.At.In(s.location())
 		detail.ScheduleAtInput = local.Format("2006-01-02T15:04")
 		detail.ScheduleAtLabel = local.Format("Mon, Jan 2 · 15:04")
+		var trigger contracts.Event
+		for i := len(view.History) - 1; i >= 0; i-- {
+			event := view.History[i]
+			if event.Type == contracts.EventTicketScheduleTriggered || event.Type == contracts.EventTicketScheduleFailed {
+				trigger = event
+				break
+			}
+		}
+		detail.ScheduleRunner = service.ScheduleRunner(view.Ticket, trigger)
 	}
 	return detail, nil
 }

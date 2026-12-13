@@ -31,6 +31,10 @@ PR-707 implements the first concrete backup lane:
 
 Backups may include projects, events, runs, gates, evidence, collaboration metadata, permission profiles, archive metadata, public security records, governance, classification, redaction rules, and audit data. Private keys, local trust decisions, redaction previews, backup snapshots, generated goal files, runtime files, worktree data, remotes, notifiers, provider caches, and MCP approvals are excluded.
 
+A project backup includes project Markdown, related delivery records and events for the selected project. Atlas filters shared monthly logs before archiving. It leaves workspace-wide settings, governance, keys and audits out of the archive.
+
+Project restore merges the selected histories with the local logs, including later months. It keeps other projects and tickets created since the backup. This also applies to older project archives with mixed event files. The plan marks these logs with `project_event_merge:<KEY>` and skips shared metadata. Regenerate plans made before this change. If the merged history would give two events in a project the same event ID, preview stops before writing data. If one link event contains snapshots on both sides of the restore boundary, Atlas refuses the operation. External parents and blockers referenced by a project must already be available at the destination. Use a workspace backup to keep both sides together.
+
 Stored backup state is split intentionally:
 
 - `.tracker/backups/manifests/<backup-id>.json` stores the local backup snapshot record and any signatures.
@@ -41,7 +45,7 @@ Stored backup state is split intentionally:
 
 ## Restore Rules
 
-Restore is preview-first. `backup restore-plan` is side-effect free and does not persist a plan or append an event. `backup restore-apply` recomputes the plan under the write lock, requires `--yes`, requires a valid actor and non-empty reason, writes only allowlisted Atlas-owned files, and records `backup.restored` after the mutation lands.
+Restore is preview-first. `backup restore-plan` saves the plan and its hashes locally without appending an event or changing tickets. `backup restore-apply` recomputes the plan under the write lock, requires `--yes`, requires a valid actor and non-empty reason, writes only allowlisted Atlas-owned files, and records `backup.restored` after the mutation lands.
 
 Restore items must be clean relative paths on the canonical Atlas restore allowlist: project markdown, event logs, run/gate/handoff/evidence/change/check markdown, collaboration metadata, permission/retention/archive metadata, public security records, governance policies/packs, classification policies/labels, redaction rules, and audit reports/packets.
 

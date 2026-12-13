@@ -91,7 +91,8 @@ func TestAgentWakeupCreatedWhenBlockerReachesDone(t *testing.T) {
 func TestAgentWakeupCommandModeLaunchesArgvWithoutShell(t *testing.T) {
 	root, ctx, actions, queries, tickets, now := setupAgentWakeupTest(t)
 	marker := filepath.Join(root, "launched.marker")
-	if _, err := actions.SetAgentAuto(ctx, "builder-1", AgentAutoModeCommand, []string{"/usr/bin/touch", marker}, contracts.Actor("human:owner"), "enable command mode"); err != nil {
+	t.Chdir(t.TempDir())
+	if _, err := actions.SetAgentAuto(ctx, "builder-1", AgentAutoModeCommand, []string{"/usr/bin/touch", filepath.Base(marker)}, contracts.Actor("human:owner"), "enable command mode"); err != nil {
 		t.Fatalf("set auto: %v", err)
 	}
 	blocker := testAgentWorkTicket("APP-1", "Blocker", contracts.StatusInReview, now)
@@ -128,12 +129,13 @@ func TestAgentWakeupCommandModeLaunchesArgvWithoutShell(t *testing.T) {
 func TestAgentWakeupCommandOutlivesCanceledRequestContext(t *testing.T) {
 	root := t.TempDir()
 	marker := filepath.Join(root, "detached.marker")
+	t.Chdir(t.TempDir())
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	wakeup := launchAgentWakeupCommand(ctx, AgentWakeup{WakeupID: "wakeup-1"}, AgentAutoConfig{
+	wakeup := launchAgentWakeupCommand(ctx, root, AgentWakeup{WakeupID: "wakeup-1"}, AgentAutoConfig{
 		AgentID: "builder-1",
 		Mode:    AgentAutoModeCommand,
-		Argv:    []string{"/usr/bin/touch", marker},
+		Argv:    []string{"/usr/bin/touch", filepath.Base(marker)},
 	})
 	if wakeup.State != AgentWakeupLaunched {
 		t.Fatalf("expected detached command launch, got %#v", wakeup)

@@ -101,6 +101,31 @@ func TestUpdateCommandRequiresYes(t *testing.T) {
 	}
 }
 
+func TestUpdateUsesReportedVersion(t *testing.T) {
+	t.Setenv("VERIFY_ATTESTATIONS", "0")
+	old := buildinfo.Version
+	t.Cleanup(func() { buildinfo.Version = old })
+	for _, stamp := range []string{"dev", "v1.18.4"} {
+		buildinfo.Version = stamp
+		for _, mode := range []string{"--check", "--dry-run"} {
+			out, err := runCLI(t, "update", mode, "--version", "v99.0.0", "--json")
+			var got update.Result
+			if err != nil || json.Unmarshal([]byte(out), &got) != nil || got.CurrentVersion != buildinfo.Current().Version || !got.UpdateAvailable {
+				t.Fatalf("%s %s: %s, %v", stamp, mode, out, err)
+			}
+			if !strings.HasPrefix(got.CurrentVersion, "v") {
+				continue // Untagged local build.
+			}
+			if out, err := runCLI(t, "update", mode, "--version", got.CurrentVersion, "--json"); err != nil || !strings.Contains(out, "up_to_date") {
+				t.Fatalf("equal version: %s, %v", out, err)
+			}
+			if _, err := runCLI(t, "update", mode, "--version", "v0.0.1"); err == nil || !strings.Contains(err.Error(), "--force") {
+				t.Fatalf("downgrade allowed: %v", err)
+			}
+		}
+	}
+}
+
 func mustCLITarGz(t *testing.T, name string, payload []byte) []byte {
 	t.Helper()
 	var raw bytes.Buffer

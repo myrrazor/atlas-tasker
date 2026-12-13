@@ -89,9 +89,10 @@ The new ordinary tool names are exact: `atlas.project.create`, `atlas.ticket.hea
 `labels`, `assignee`, and `reviewer`. Omitted fields stay unchanged; explicit empty values clear the
 supported description, acceptance, labels, assignee, or reviewer fields. It cannot change status or
 policy. A supplied description goes unchanged from the adapter to the existing Markdown storage;
-that codec's normal boundary-whitespace formatting still applies. `atlas.ticket.create` still needs
-an explicit `type`; MCP can store a template name but does not apply its defaults. Template-provided
-type is a CLI-only `tracker ticket create` behavior.
+that codec's normal boundary-whitespace formatting still applies. For `atlas.ticket.create`,
+supply `type` unless the named workspace template specifies one. Template defaults include the
+reviewer, policy and acceptance criteria. Check `warnings` before assuming those defaults applied.
+With an explicit type and a missing template, Atlas keeps the name and returns `template_not_found`.
 
 Schemas use `additionalProperties: false`. Use the names returned by `tracker mcp schema --json`
 exactly: unknown fields, wrong types, null edit values, and silent aliases are rejected.

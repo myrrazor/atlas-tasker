@@ -922,6 +922,12 @@ button:active,
 
 /* ---------- filters ---------- */
 
+.filters-shell,
+.filters-shell > summary {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .filters-shell > summary {
   display: inline-flex;
   align-items: center;
@@ -1325,7 +1331,7 @@ nav.project-switch a[aria-current="page"] {
   border-radius: 999px;
   padding: 2px 7px;
   font-family: var(--font-mono);
-  font-size: 9.5px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -1397,7 +1403,7 @@ nav.project-switch a[aria-current="page"] {
   border-radius: 999px;
   padding: 3px 8px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
@@ -3156,7 +3162,26 @@ button:disabled {
   }
 }
 
+/* At high zoom, stack the badge instead of squeezing the ticket ID. */
+@media (max-width: 320px) {
+  body[data-page="board"] .topbar,
+  .filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .topbar .new-button { grid-area: 4 / 1; }
+  .brand img { max-width: 100%; }
+  .column.is-active-mobile { min-width: 0; }
+  .ticket-card .card-prio { grid-column: 1 / -1; justify-self: start; }
+  .ticket-id { padding-right: 0; white-space: normal; overflow-wrap: anywhere; }
+}
+
 @media (prefers-color-scheme: light) {
+  .card-prio.prio-critical, .priority.critical { color: #912322; }
+  .card-prio.prio-high, .priority.high { color: #774700; }
+  .card-prio.prio-medium, .priority.medium { color: #154699; }
+  .card-prio.prio-low, .priority.low { color: #374350; }
+
   :root {
     color-scheme: light;
     --bg: #f3efe4;

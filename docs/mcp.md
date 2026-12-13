@@ -93,11 +93,11 @@ Use the exact names published by `tracker mcp schema`; Atlas does not accept sil
 The adapter passes a supplied description unchanged to the existing Markdown storage path; that
 codec's normal boundary-whitespace formatting still applies when the ticket is persisted.
 
-`atlas.ticket.create` always requires an explicit `type`; its MCP handler stores a supplied template
-name but does not apply template defaults. Template-provided type remains a CLI-only convenience for
-`tracker ticket create`. All five tracked tools above require both actor and non-empty reason. Their
-schemas use `additionalProperties: false`, so misspelled or unknown arguments fail instead of being
-ignored.
+`atlas.ticket.create` accepts a workspace `template`. It applies the CLI defaults to blank fields.
+Supply `type` unless the template defines it. With an explicit type, a missing template is kept as
+metadata and the result includes a `template_not_found` warning. All tracked writes require both
+an actor and a non-empty reason. Their schemas use `additionalProperties: false` to reject
+misspelled or unknown arguments.
 
 ## High-Impact Approval Flow
 
@@ -153,7 +153,16 @@ tracker mcp serve \
   --max-text-tokens-estimate 4000
 ```
 
-Paged list tools accept `limit` and `cursor`. Grouped tools keep independent cursors: `atlas.board` accepts `cursor_by_status`, and `atlas.dashboard` accepts `cursor_by_section`. Boards default to at most 10 cards per column and can reduce the page size to fit the result cap. Echo the entire `next_cursor_by_status` map until it is empty; its `done` values keep completed columns from repeating. Each column reports its total, shown, and remaining counts. See [MCP JSON contracts](mcp-json-contracts.md) for paging details. Results that still exceed the byte cap return a truncated summary with a hint to narrow the request.
+Paged list tools accept `limit` and `cursor`. Both `atlas.board` and project or workspace
+`atlas.status` use `cursor_by_status` for independent columns. Echo the entire
+`next_cursor_by_status` map until it is empty. For status, read the map inside
+`pagination.board`. A `done` cursor keeps a completed column empty. `atlas.board` defaults to
+10 cards per column and may reduce that limit to fit the byte cap. `atlas.dashboard` accepts
+`cursor_by_section`.
+
+Large ticket reads can omit history. Use `atlas.ticket.history` to retrieve events in pages.
+Large bulk results keep the outcome and list only failed ticket IDs with their error codes.
+Retry only failures. See [MCP JSON contracts](mcp-json-contracts.md) for the exact fields.
 
 ## More
 

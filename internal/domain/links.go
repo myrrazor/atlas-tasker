@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
 )
 
@@ -26,6 +27,15 @@ func ApplyLink(tickets map[string]contracts.TicketSnapshot, id string, otherID s
 	self := tickets[id]
 	other := tickets[otherID]
 
+	// Walk from the proposed prerequisite back towards its prerequisites.
+	// Reaching the dependent would leave everyone in that cycle waiting.
+	dependent, prerequisite := id, otherID
+	if kind == LinkBlocks {
+		dependent, prerequisite = otherID, id
+	}
+	if err := validateLineage(tickets, kind, []string{prerequisite}, dependent); err != nil {
+		return err
+	}
 	switch kind {
 	case LinkBlocks:
 		self.Blocks = addUnique(self.Blocks, otherID)
@@ -34,9 +44,6 @@ func ApplyLink(tickets map[string]contracts.TicketSnapshot, id string, otherID s
 		self.BlockedBy = addUnique(self.BlockedBy, otherID)
 		other.Blocks = addUnique(other.Blocks, id)
 	case LinkParent:
-		if wouldCreateParentCycle(tickets, id, otherID) {
-			return fmt.Errorf("parent link creates cycle: %s -> %s", id, otherID)
-		}
 		self.Parent = otherID
 	default:
 		return fmt.Errorf("unsupported link kind: %s", kind)
@@ -103,21 +110,60 @@ func validateLinkInput(tickets map[string]contracts.TicketSnapshot, id string, o
 	}
 }
 
-func wouldCreateParentCycle(tickets map[string]contracts.TicketSnapshot, childID string, parentID string) bool {
-	current := parentID
-	visited := map[string]struct{}{}
-	for current != "" {
-		if current == childID {
-			return true
-		}
-		if _, seen := visited[current]; seen {
-			return true
-		}
-		visited[current] = struct{}{}
-		next := tickets[current].Parent
-		current = strings.TrimSpace(next)
+// ValidateRelationships checks a complete workspace without rewriting old links.
+func ValidateRelationships(tickets []contracts.TicketSnapshot) error {
+	byID := make(map[string]contracts.TicketSnapshot, len(tickets))
+	ids := make([]string, 0, len(tickets))
+	for _, ticket := range tickets {
+		byID[ticket.ID] = ticket
+		ids = append(ids, ticket.ID)
 	}
-	return false
+	if err := validateLineage(byID, LinkParent, ids, ""); err != nil {
+		return err
+	}
+	return validateLineage(byID, LinkBlockedBy, ids, "")
+}
+
+func validateLineage(tickets map[string]contracts.TicketSnapshot, kind LinkKind, roots []string, dependent string) error {
+	// Only revisit a node on the current path to detect a cycle. Multiple
+	// tickets may safely share the same prerequisite.
+	visiting := map[string]bool{}
+	if dependent != "" {
+		visiting[dependent] = true
+	}
+	var visit func(string, string) error
+	visit = func(from, id string) error {
+		if active, seen := visiting[id]; seen {
+			if active {
+				return apperr.New(apperr.CodeConflict, fmt.Sprintf("%s link creates cycle: %s -> %s", kind, from, id))
+			}
+			return nil
+		}
+		ticket, ok := tickets[id]
+		if !ok {
+			return fmt.Errorf("%s has a missing %s ticket: %s", from, kind, id)
+		}
+		visiting[id] = true
+		links := ticket.BlockedBy
+		if kind == LinkParent {
+			links = []string{ticket.Parent}
+		}
+		for _, next := range links {
+			if next = strings.TrimSpace(next); next != "" {
+				if err := visit(id, next); err != nil {
+					return err
+				}
+			}
+		}
+		visiting[id] = false
+		return nil
+	}
+	for _, root := range roots {
+		if err := visit(dependent, root); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func addUnique(values []string, value string) []string {

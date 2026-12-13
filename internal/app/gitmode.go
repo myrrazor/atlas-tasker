@@ -4,7 +4,27 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
+	"github.com/myrrazor/atlas-tasker/internal/storage"
 )
+
+func resolveInitGitMode(root string, mode, fallback GitMode) (GitMode, error) {
+	if mode == "" {
+		raw, err := os.ReadFile(filepath.Join(storage.TrackerDir(root), "runtime", "git-mode"))
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		mode = GitMode(strings.TrimSpace(string(raw)))
+		if mode == "" {
+			mode = fallback
+		}
+	}
+	if !mode.IsValid() {
+		return "", apperr.New(apperr.CodeInvalidInput, "invalid git mode, choose shared, private, or unmanaged")
+	}
+	return mode.Normalized(), nil
+}
 
 func workspaceGitignoreBlock() string {
 	return strings.Join([]string{

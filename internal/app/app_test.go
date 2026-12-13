@@ -109,7 +109,10 @@ func TestInitDoesNotWriteHostMCPWhenLookPathEmpty(t *testing.T) {
 func TestInstallWorkspaceSkillsAddsPortableGuideWhenOnlyClaudeDetected(t *testing.T) {
 	a := testApp(t)
 	root := t.TempDir()
-	if err := a.installWorkspaceSkills(&Workspace{Root: root}, []integrations.Detection{{Target: integrations.TargetClaude, Found: true}}); err != nil {
+	if err := os.Mkdir(filepath.Join(a.Home(), ".claude"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Init(context.Background(), InitOptions{Root: root, Agents: true, WriteClientCfg: true}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "CLAUDE.md")); err != nil {

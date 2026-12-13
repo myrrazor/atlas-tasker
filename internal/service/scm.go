@@ -56,7 +56,8 @@ func (s SCMService) TicketRefs(ctx context.Context, ticketID string) ([]GitCommi
 	if strings.TrimSpace(ticketID) == "" {
 		return []GitCommitView{}, nil
 	}
-	output, err := s.gitOutput(ctx, "log", "--date=iso-strict", "--pretty=format:%H%x1f%cI%x1f%s", "--all", "--grep", ticketID)
+	pattern := "(^|[^[:alnum:]_-])" + regexp.QuoteMeta(ticketID) + "([^[:alnum:]_-]|$)"
+	output, err := s.gitOutput(ctx, "log", "--date=iso-strict", "--pretty=format:%H%x1f%cI%x1f%s", "--all", "--extended-regexp", "--grep", pattern)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
 			return []GitCommitView{}, nil
@@ -151,12 +152,23 @@ func (s SCMService) ContextForTicket(ctx context.Context, ticket contracts.Ticke
 		if err != nil {
 			return GitContextView{}, err
 		}
-		branch := strings.ToLower(repo.Branch)
-		id := strings.ToLower(ticket.ID)
-		view.CurrentBranchMatches = branch != "" && strings.Contains(branch, id)
+		view.CurrentBranchMatches = branchMatchesTicket(repo.Branch, ticket.ID)
 		view.Refs = refs
 	}
 	return view, nil
+}
+
+func branchMatchesTicket(branch, ticketID string) bool {
+	id := strings.ToLower(ticketID)
+	if id == "" {
+		return false
+	}
+	for part := range strings.SplitSeq(strings.ToLower(branch), "/") {
+		if part == id || strings.HasPrefix(part, id+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s SCMService) gitOutput(ctx context.Context, args ...string) (string, error) {
@@ -231,7 +243,9 @@ func (s SCMService) BranchExists(ctx context.Context, branch string) (bool, erro
 }
 
 func (s SCMService) ChangedFiles(ctx context.Context) ([]string, error) {
-	output, err := s.gitOutput(ctx, "status", "--porcelain", "--untracked-files=all")
+	// NUL-delimited paths remain unquoted. See both sides of renames so
+	// moving source into a managed directory still counts as a deletion.
+	output, err := s.gitOutput(ctx, "status", "--porcelain", "-z", "--no-renames", "--untracked-files=all")
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
 			return []string{}, nil
@@ -240,22 +254,12 @@ func (s SCMService) ChangedFiles(ctx context.Context) ([]string, error) {
 	}
 	seen := map[string]struct{}{}
 	files := make([]string, 0)
-	for _, raw := range strings.Split(strings.TrimRight(output, "\n"), "\n") {
-		line := strings.TrimRight(raw, "\r")
-		if strings.TrimSpace(line) == "" {
+	for line := range strings.SplitSeq(output, "\x00") {
+		if len(line) <= 3 {
 			continue
 		}
-		path := line
-		if len(path) > 3 {
-			path = strings.TrimSpace(path[3:])
-		} else {
-			path = strings.TrimSpace(path)
-		}
-		if strings.Contains(path, " -> ") {
-			parts := strings.SplitN(path, " -> ", 2)
-			path = strings.TrimSpace(parts[1])
-		}
-		if path == "" || isAtlasWorkspacePath(path) {
+		path := line[3:]
+		if isAtlasWorkspacePath(path) {
 			continue
 		}
 		if _, ok := seen[path]; ok {

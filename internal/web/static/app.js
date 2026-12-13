@@ -37,7 +37,7 @@
     document.addEventListener('keydown', (event) => {
       const onBoard = document.body.dataset.page === 'board';
       if (onBoard && event.key === 'n' && !event.metaKey && !event.ctrlKey && event.target === document.body) {
-        window.location.href = boardPath() + '?new=1';
+        window.location.href = document.querySelector('.new-button')?.href || boardPath() + '?new=1';
       }
       if (onBoard && event.key === '/' && event.target === document.body) {
         event.preventDefault();
@@ -1305,6 +1305,11 @@
           const html = await response.text();
           const text = flashFromHTML(html) || `Save failed (${response.status})`;
           showFlash(text, true, form);
+          if (response.status === 409 && form.action.includes('/tickets/bulk')) {
+            const doc = new DOMParser().parseFromString(html, 'text/html');
+            const retry = doc.querySelector('.bulk-shell [name="ticket_ids"]');
+            if (retry?.value) form.elements.ticket_ids.value = retry.value;
+          }
           if (response.status === 409 && String(form.action || '').indexOf('/tickets/create') !== -1) {
             const doc = new DOMParser().parseFromString(html, 'text/html');
             const fresh = doc.querySelector('form[action*="/tickets/create"] [name="submit_id"]');

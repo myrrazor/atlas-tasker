@@ -1,6 +1,6 @@
 # Scheduled Work
 
-Atlas schedules a ticket once at an exact RFC3339 instant. The ticket's assignee is the runner, so the schedule cannot quietly name one owner while the workflow names another.
+Atlas schedules a ticket once at an exact RFC3339 instant. Scheduling assigns the ticket to the runner. Reassigning pending work changes who receives it. An unassigned ticket stays pending until someone assigns it. Once a schedule fires, its history keeps the runner recorded at that time.
 
 ## Human reminders
 
@@ -17,6 +17,8 @@ tracker schedule set APP-12 \
 Atlas rejects a past or current instant before changing the schedule or ticket assignee.
 
 Before the due time, `tracker schedule list` reports the ticket as `scheduled`. Once it is past due but has not been ticked, it is `overdue`. A tick records `ticket.schedule_triggered`, which goes through the same terminal, file, webhook, and subscription notification paths as other Atlas alerts.
+
+A human reminder is `notified` when the delivery log confirms success at one or more configured destinations. This confirms delivery to a destination, without tracking whether the person read it. If every attempt failed, the reminder shows `failed`. Inspect `tracker notify dead-letter` for individual failures. With no destination or no retained delivery record, Atlas can only confirm `triggered`.
 
 ## Agent work
 
@@ -38,7 +40,7 @@ tracker agent auto set builder-1 --mode command \
   --actor human:owner --reason "allow scheduled pickup"
 ```
 
-Arguments are passed directly without a shell. Existing placeholders still work, plus `{scheduled_at}` for the ticket's UTC schedule time. Shell interpreters remain rejected. If launch fails, Atlas records a durable failed state and does not loop; reschedule the ticket after fixing the command.
+Scheduled and dependency commands start in the ticket's workspace root. Arguments are passed directly without a shell. Existing placeholders still work, plus `{scheduled_at}` for the ticket's UTC schedule time. Shell interpreters remain rejected. Atlas checks the profile again at trigger time. A disabled or missing agent, or an unsuccessful launch, produces a durable failure. Reschedule after correcting the problem.
 
 Agent schedules are owner-only because they can start a local process. The agent profile determines the provider/model family and keeps the rest of Atlas's capability, policy, lease, and review behavior intact once the worker picks up the ticket.
 
@@ -51,6 +53,8 @@ tracker schedule tick --actor human:owner --reason "scheduled tick"
 ```
 
 `tick` handles every due, untriggered schedule and is safe to run again. `--now` exists for deterministic operations and tests. Use `tracker schedule clear` to remove a schedule or `schedule set` to replace it and reset its outcome.
+
+If Atlas cannot acquire the workspace lock, unticked reminders stay pending for a later attempt. When a non-owner ticks a mix of human and agent schedules, Atlas handles the human reminders and reports each `skipped` agent ticket. An owner can tick the remaining work. If every due ticket requires the owner, the command returns a permission error.
 
 ```bash
 tracker schedule list --project APP --from 2026-08-10T00:00:00-04:00 --to 2026-08-11T00:00:00-04:00

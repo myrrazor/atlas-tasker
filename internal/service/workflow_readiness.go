@@ -8,9 +8,52 @@ import (
 
 	"github.com/myrrazor/atlas-tasker/internal/apperr"
 	"github.com/myrrazor/atlas-tasker/internal/contracts"
+	"github.com/myrrazor/atlas-tasker/internal/domain"
 )
 
 const dependencyBlockedReason = "dependency_blocked"
+
+func validateTicketMove(ticket contracts.TicketSnapshot, to contracts.Status) error {
+	if err := domain.ValidateTransition(ticket.Status, to); err != nil {
+		return err
+	}
+	if ticket.Status == contracts.StatusInReview && ticket.ReviewState == contracts.ReviewStatePending && to != contracts.StatusDone {
+		return apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s is awaiting review. The reviewer or human:owner must use ticket reject with a reason to return it to in_progress", ticket.ID))
+	}
+	return nil
+}
+
+func requireClosedGates(ticket contracts.TicketSnapshot) error {
+	if len(ticket.OpenGateIDs) > 0 {
+		return apperr.New(apperr.CodeConflict, fmt.Sprintf("ticket %s cannot complete while gates are open", ticket.ID))
+	}
+	return nil
+}
+
+func workerAllowedByPolicy(policy EffectivePolicyView, actor contracts.Actor) bool {
+	return len(policy.AllowedWorkers) == 0 || actor == "human:owner" || actorInList(actor, policy.AllowedWorkers)
+}
+
+func canReviewTicket(ticket contracts.TicketSnapshot, policy EffectivePolicyView, actor contracts.Actor, now time.Time) bool {
+	_, allowed := approvalReviewerForActor(ticket, policy, actor, now)
+	return allowed || actor == "human:owner"
+}
+
+// Approval in review_gate mode closes one review gate and completes the
+// ticket. A second open gate (or a lone non-review gate) prevents completion.
+func (s *QueryService) approvalBlockedByGate(ctx context.Context, ticket contracts.TicketSnapshot, policy EffectivePolicyView) (bool, error) {
+	if policy.CompletionMode != contracts.CompletionModeReviewGate || len(ticket.OpenGateIDs) == 0 {
+		return false, nil
+	}
+	if len(ticket.OpenGateIDs) > 1 {
+		return true, nil
+	}
+	gate, err := s.Gates.LoadGate(ctx, ticket.OpenGateIDs[0])
+	if err != nil {
+		return false, err
+	}
+	return gate.Kind != contracts.GateKindReview || gate.State != contracts.GateStateOpen || gate.TicketID != ticket.ID, nil
+}
 
 type dependencyOverrideKey struct{}
 

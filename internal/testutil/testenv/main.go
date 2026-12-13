@@ -33,7 +33,10 @@ func Run(run func() int) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	for key, value := range map[string]string{"HOME": home, "XDG_STATE_HOME": filepath.Join(home, "state"), "XDG_CONFIG_HOME": filepath.Join(home, "config")} {
+	for key, value := range map[string]string{
+		"HOME": home, "XDG_STATE_HOME": filepath.Join(home, "state"), "XDG_CONFIG_HOME": filepath.Join(home, "config"),
+		"CODEX_HOME": "", "CLAUDE_CONFIG_DIR": "",
+	} {
 		if err := os.Setenv(key, value); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			return 1

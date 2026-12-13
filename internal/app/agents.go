@@ -3,8 +3,10 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,7 +15,7 @@ import (
 	"github.com/myrrazor/atlas-tasker/internal/integrations/adapter/host"
 )
 
-func (a *App) setupAgents(ctx context.Context, ws *Workspace) AgentSetupReport {
+func (a *App) setupAgents(ctx context.Context, ws *Workspace, targets []integrations.Target) AgentSetupReport {
 	report := AgentSetupReport{Attempted: true}
 	detections := integrations.Detect(integrations.DetectOptions{
 		Workspace: ws.Root,
@@ -25,45 +27,49 @@ func (a *App) setupAgents(ctx context.Context, ws *Workspace) AgentSetupReport {
 	if command == "" {
 		command = "tracker"
 	}
-	wrote := false
+	auto := len(targets) == 0
 	for _, d := range detections {
-		if !d.Found || d.Target == integrations.TargetGeneric {
+		if d.Target == integrations.TargetGeneric || (!auto && !slices.Contains(targets, d.Target)) {
+			continue
+		}
+		if !d.Found {
+			if !auto {
+				report.Clients = append(report.Clients, AgentClientReport{Target: d.Target, Status: AgentNotDetected, Detail: "guidance only"})
+			}
 			continue
 		}
 		client := a.registerDetectedClient(ctx, d.Target, command, GlobalMCPArgsFor(d.Target))
 		report.Clients = append(report.Clients, client)
-		if client.Status == AgentWritten || client.Status == AgentPendingClientRestart {
-			wrote = true
+		if client.Status == AgentUnverified && (d.Target == integrations.TargetCodex || d.Target == integrations.TargetCursor) {
+			report.Notes = append(report.Notes, client.Detail)
 		}
 	}
-	genericPath := filepath.Join(a.stateDir, "integrations", "atlas-mcp.json")
-	genericArgs := GlobalMCPArgs()
-	if err := writePortableDescriptor(genericPath, command, genericArgs); err != nil {
-		report.Notes = append(report.Notes, "generic portable descriptor: "+err.Error())
-	} else {
-		status := verifyGlobalMCPJSON(genericPath, command, genericArgs)
-		report.Clients = append(report.Clients, AgentClientReport{
-			Target:     integrations.TargetGeneric,
-			Status:     status,
-			Command:    command,
-			Args:       genericArgs,
-			ConfigPath: genericPath,
+	if auto || slices.Contains(targets, integrations.TargetGeneric) {
+		generic := AgentClientReport{
+			Target: integrations.TargetGeneric, Command: command, Args: GlobalMCPArgs(),
+			ConfigPath: filepath.Join(a.stateDir, "integrations", "atlas-mcp.json"),
 			Detail:     "portable descriptor only; not a live client config",
-		})
-		wrote = wrote || status == AgentWritten
+		}
+		report.Clients = append(report.Clients, writeClientRegistration(generic))
 	}
-	if len(report.Clients) == 1 && report.Clients[0].Target == integrations.TargetGeneric && !wrote {
-		report.Notes = append(report.Notes, "no supported coding agents detected")
+	if auto {
+		targets = detectedSkillTargets(detections)
 	}
-	if err := a.installWorkspaceSkills(ws, detections); err != nil {
-		report.Notes = append(report.Notes, "workspace skills: "+err.Error())
+	installer := integrations.Installer{Root: ws.Root}
+	for _, target := range targets {
+		result, err := installer.Install(target, false)
+		if err != nil {
+			report.Notes = append(report.Notes, "workspace skills: "+err.Error())
+			continue
+		}
+		for _, path := range result.Collisions {
+			report.Notes = append(report.Notes, "kept custom file at "+path+" (skill collision)")
+		}
 	}
 	for i := range report.Clients {
 		attachSkillReport(&report.Clients[i], ws.Root, report.Clients[i].Target)
 	}
-	if wrote {
-		_ = a.recordUninstallClientActions(command, GlobalMCPArgs(), report.Clients)
-	}
+	_ = a.recordUninstallClientActions(command, GlobalMCPArgs(), report.Clients)
 	return report
 }
 
@@ -73,13 +79,11 @@ func (a *App) registerDetectedClient(ctx context.Context, target integrations.Ta
 	exe := integrations.LookClientExecutable(a.lookPath(), target)
 	switch target {
 	case integrations.TargetCursor:
-		path := filepath.Join(a.home, ".cursor", "mcp.json")
-		client.ConfigPath = path
-		return a.writeJSONRegistration(path, command, args, client, "Cursor loads new MCP servers after a restart")
+		client.ConfigPath = filepath.Join(a.home, ".cursor", "mcp.json")
+		return writeClientRegistration(client)
 	case integrations.TargetCodex:
-		path := filepath.Join(a.home, ".codex", "config.toml")
-		client.ConfigPath = path
-		return a.writeTOMLRegistration(path, command, args, client)
+		client.ConfigPath = filepath.Join(integrations.CodexConfigDir(a.home, a.getenv()), "config.toml")
+		return writeClientRegistration(client)
 	case integrations.TargetClaude:
 		client.ConfigPath = filepath.Join(a.home, ".claude.json")
 		if exe == "" {
@@ -130,97 +134,97 @@ func attachSkillReport(client *AgentClientReport, root string, target integratio
 		return
 	}
 	client.SkillDir = dir
-	if _, err := os.Stat(filepath.Join(root, filepath.FromSlash(dir), "SKILL.md")); err == nil {
-		client.SkillInstalled = true
-	}
+	path := filepath.Join(root, filepath.FromSlash(dir), "SKILL.md")
+	body, err := os.ReadFile(path)
+	client.SkillInstalled = err == nil && integrations.AtlasManagedSkillFile(path, body)
 }
 
-func (a *App) writeJSONRegistration(path, command string, args []string, client AgentClientReport, restartNote string) AgentClientReport {
-	if configEntrySymlinked(path) {
-		client.Status = AgentUnverified
-		client.Detail = "refusing symlinked MCP config"
-		return client
-	}
-	existing, err := host.ReadExisting(path)
-	if err != nil {
+func writeClientRegistration(client AgentClientReport) AgentClientReport {
+	if err := ensureClientRegistration(client); err != nil {
 		client.Status = AgentUnverified
 		client.Detail = err.Error()
-		return client
-	}
-	if unmanagedJSONCollision(existing, command, args) {
-		client.Status = AgentUnverified
-		client.Detail = "existing unmanaged atlas-tasker entry"
-		return client
-	}
-	entry := adapter.StandardServerEntry{Type: adapter.RegistrationTransportStdio, Command: command, Args: append([]string(nil), args...)}
-	merged, err := host.MergeJSONServer(existing, GlobalMCPServerName, entry)
-	if err != nil {
-		client.Status = AgentUnverified
-		client.Detail = err.Error()
-		return client
-	}
-	if string(existing) != string(merged) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			client.Status = AgentUnverified
-			client.Detail = err.Error()
-			return client
-		}
-		if err := os.WriteFile(path, append(merged, '\n'), 0o600); err != nil {
-			client.Status = AgentUnverified
-			client.Detail = err.Error()
-			return client
-		}
-	}
-	client.Status = verifyGlobalMCPJSON(path, command, args)
-	if client.Status == AgentWritten && restartNote != "" {
+	} else if client.Target == integrations.TargetCursor {
 		client.Status = AgentPendingClientRestart
-		client.Detail = restartNote
+		client.Detail = "Cursor loads new MCP servers after a restart"
+	} else {
+		client.Status = AgentWritten
 	}
 	return client
 }
 
-func (a *App) writeTOMLRegistration(path, command string, args []string, client AgentClientReport) AgentClientReport {
-	if configEntrySymlinked(path) {
-		client.Status = AgentUnverified
-		client.Detail = "refusing symlinked Codex config"
-		return client
+func clientConfigIsTOML(target integrations.Target) bool {
+	return target == integrations.TargetCodex || target == integrations.TargetGrok
+}
+
+// A matching user entry needs no rewrite, including quoted TOML keys and
+// comments. Any other entry at the same name belongs to the user.
+func ensureClientRegistration(client AgentClientReport) error {
+	path := client.ConfigPath
+	if !filepath.IsAbs(path) || configEntrySymlinked(path) {
+		return fmt.Errorf("refusing relative or symlinked MCP config")
 	}
 	existing, err := host.ReadExisting(path)
 	if err != nil {
-		client.Status = AgentUnverified
-		client.Detail = err.Error()
-		return client
+		return err
 	}
-	required := false
-	merged, err := host.MergeTOMLServer(existing, GlobalMCPServerName, []host.TOMLField{
-		{Key: "command", Value: command},
-		{Key: "args", Array: append([]string(nil), args...)},
-		{Key: "required", Bool: &required},
-	})
+	// Codex and Grok both keep the user entry in TOML. Grok's file is written
+	// by the grok CLI (including enabled = true); this path only recognizes it.
+	tomlConfig := clientConfigIsTOML(client.Target)
+	inspect := host.InspectJSONServer
+	if tomlConfig {
+		inspect = host.InspectTOMLServer
+	}
+	check := func(body []byte) (bool, error) {
+		entry, parsed, present, usable := inspect(body, GlobalMCPServerName)
+		if !parsed {
+			return false, fmt.Errorf("malformed MCP config at %s", path)
+		}
+		if !present {
+			return false, nil
+		}
+		if !usable || entry.Command != client.Command || !slices.Equal(entry.Args, client.Args) || !host.ManagedServerFields(entry, tomlConfig) {
+			return false, fmt.Errorf("existing unmanaged atlas-tasker entry at %s, left unchanged", path)
+		}
+		return true, nil
+	}
+	// Portable descriptors are Atlas-owned and may need a new executable path.
+	if client.Target != integrations.TargetGeneric {
+		if present, err := check(existing); present || err != nil {
+			return err
+		}
+	}
+	var merged []byte
+	if client.Target == integrations.TargetCodex {
+		required := false
+		merged, err = host.MergeTOMLServer(existing, GlobalMCPServerName, []host.TOMLField{
+			{Key: "command", Value: client.Command},
+			{Key: "args", Array: client.Args},
+			{Key: "required", Bool: &required},
+		})
+	} else {
+		entry := adapter.StandardServerEntry{Type: adapter.RegistrationTransportStdio, Command: client.Command, Args: client.Args}
+		merged, err = host.MergeJSONServer(existing, GlobalMCPServerName, entry)
+		merged = append(merged, '\n')
+	}
 	if err != nil {
-		client.Status = AgentUnverified
-		client.Detail = err.Error()
-		return client
+		return err
+	}
+	if valid, err := check(merged); err != nil || !valid {
+		return fmt.Errorf("invalid proposed MCP registration for %s", path)
 	}
 	if string(existing) != string(merged) {
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			client.Status = AgentUnverified
-			client.Detail = err.Error()
-			return client
-		}
-		if err := os.WriteFile(path, merged, 0o600); err != nil {
-			client.Status = AgentUnverified
-			client.Detail = err.Error()
-			return client
+		if err := atomicPrivateFile(path, merged); err != nil {
+			return err
 		}
 	}
-	if verifyTOMLRegistration(path, command, args) {
-		client.Status = AgentWritten
-	} else {
-		client.Status = AgentUnverified
-		client.Detail = "codex config.toml did not contain the Atlas-managed entry"
+	written, err := os.ReadFile(path)
+	if err != nil {
+		return err
 	}
-	return client
+	if valid, err := check(written); err != nil || !valid {
+		return fmt.Errorf("could not verify MCP registration at %s", path)
+	}
+	return nil
 }
 
 func (a *App) runClientRegistration(ctx context.Context, client AgentClientReport, exe string, prefix, extra []string) AgentClientReport {
@@ -259,113 +263,6 @@ func configEntrySymlinked(path string) bool {
 	return err == nil && info.Mode()&os.ModeSymlink != 0
 }
 
-func writePortableDescriptor(path, command string, args []string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
-	existing, err := host.ReadExisting(path)
-	if err != nil {
-		return err
-	}
-	entry := adapter.StandardServerEntry{Type: adapter.RegistrationTransportStdio, Command: command, Args: append([]string(nil), args...)}
-	merged, err := host.MergeJSONServer(existing, GlobalMCPServerName, entry)
-	if err != nil {
-		return err
-	}
-	if string(existing) == string(merged) {
-		return nil
-	}
-	return os.WriteFile(path, append(merged, '\n'), 0o600)
-}
-
-func unmanagedJSONCollision(existing []byte, command string, args []string) bool {
-	if len(strings.TrimSpace(string(existing))) == 0 {
-		return false
-	}
-	var doc map[string]any
-	if json.Unmarshal(existing, &doc) != nil {
-		return false
-	}
-	servers, _ := doc["mcpServers"].(map[string]any)
-	entry, _ := servers[GlobalMCPServerName].(map[string]any)
-	if entry == nil {
-		return false
-	}
-	gotCmd, _ := entry["command"].(string)
-	gotArgs, ok := jsonStringSlice(entry["args"])
-	if gotCmd == command && ok && slicesEqual(gotArgs, args) {
-		return false
-	}
-	if gotCmd == "" {
-		return false
-	}
-	return true
-}
-
-func verifyGlobalMCPJSON(path, command string, args []string) AgentClientStatus {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return AgentUnverified
-	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return AgentUnverified
-	}
-	servers, _ := doc["mcpServers"].(map[string]any)
-	entry, _ := servers[GlobalMCPServerName].(map[string]any)
-	if entry == nil {
-		return AgentUnverified
-	}
-	gotCmd, _ := entry["command"].(string)
-	if filepath.Clean(gotCmd) != filepath.Clean(command) && gotCmd != command {
-		return AgentUnverified
-	}
-	gotArgs, ok := jsonStringSlice(entry["args"])
-	if !ok || !slicesEqual(gotArgs, args) {
-		return AgentUnverified
-	}
-	return AgentWritten
-}
-
-func verifyTOMLRegistration(path, command string, args []string) bool {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return false
-	}
-	body := string(raw)
-	if !strings.Contains(body, "[mcp_servers."+GlobalMCPServerName+"]") && !strings.Contains(body, `[mcp_servers."`+GlobalMCPServerName+`"]`) {
-		return false
-	}
-	if !strings.Contains(body, command) {
-		return false
-	}
-	for _, arg := range args {
-		if !strings.Contains(body, arg) {
-			return false
-		}
-	}
-	return true
-}
-
-func jsonStringSlice(v any) ([]string, bool) {
-	switch typed := v.(type) {
-	case []string:
-		return typed, true
-	case []any:
-		out := make([]string, 0, len(typed))
-		for _, item := range typed {
-			s, ok := item.(string)
-			if !ok {
-				return nil, false
-			}
-			out = append(out, s)
-		}
-		return out, true
-	default:
-		return nil, false
-	}
-}
-
 func slicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -378,28 +275,23 @@ func slicesEqual(a, b []string) bool {
 	return true
 }
 
-func (a *App) installWorkspaceSkills(ws *Workspace, detections []integrations.Detection) error {
-	installer := integrations.Installer{Root: ws.Root}
+func detectedSkillTargets(detections []integrations.Detection) []integrations.Target {
+	var targets []integrations.Target
 	hasAgentsGuide := false
 	for _, d := range detections {
 		if !d.Found || d.Target == integrations.TargetGeneric {
 			continue
 		}
-		if _, err := installer.Install(d.Target, false); err != nil {
-			return err
-		}
+		targets = append(targets, d.Target)
 		if d.Target != integrations.TargetClaude {
 			hasAgentsGuide = true
 		}
 	}
-	// Hosts such as Meta Muse may read AGENTS.md but are not detected as coding
-	// clients. Also cover a machine where only Claude was detected.
+	// A Claude-only machine still needs a portable AGENTS.md for other hosts.
 	if !hasAgentsGuide {
-		if _, err := installer.Install(integrations.TargetGeneric, false); err != nil {
-			return err
-		}
+		targets = append(targets, integrations.TargetGeneric)
 	}
-	return nil
+	return targets
 }
 
 func (a *App) ListAgentClients(ctx context.Context) AgentSetupReport {
@@ -414,7 +306,7 @@ func (a *App) ListAgentClients(ctx context.Context) AgentSetupReport {
 		toml   bool
 	}{
 		{integrations.TargetCursor, filepath.Join(a.home, ".cursor", "mcp.json"), false},
-		{integrations.TargetCodex, filepath.Join(a.home, ".codex", "config.toml"), true},
+		{integrations.TargetCodex, filepath.Join(integrations.CodexConfigDir(a.home, a.getenv()), "config.toml"), true},
 		{integrations.TargetGrok, filepath.Join(a.home, ".grok", "config.toml"), true},
 		{integrations.TargetClaude, filepath.Join(a.home, ".claude.json"), false},
 		{integrations.TargetGeneric, filepath.Join(a.stateDir, "integrations", "atlas-mcp.json"), false},
@@ -497,39 +389,21 @@ func (a *App) inspectUserClient(target integrations.Target, path string, toml bo
 		client.Detail = err.Error()
 		return client, true
 	}
-	if toml {
-		raw, readErr := os.ReadFile(path)
-		if readErr != nil {
-			client.Status = AgentUnverified
-			client.Detail = readErr.Error()
-			return client, true
-		}
-		entry, parsed, present, usable := host.InspectTOMLServer(raw, GlobalMCPServerName)
-		if !parsed {
-			client.Status = AgentUnverified
-			client.Detail = "user-scoped config is malformed"
-			return client, true
-		}
-		if !present {
-			return client, false
-		}
-		client.Command = entry.Command
-		client.Args = append([]string(nil), entry.Args...)
-		if !usable {
-			client.Status = AgentUnverified
-			client.Detail = "user-scoped Atlas entry is invalid"
-			return client, true
-		}
-		if commandMatchesAtlas(entry.Command, command, a.lookPath()) && slicesEqual(entry.Args, args) {
-			client.Status = AgentPendingClientRestart
-			client.Detail = "user-scoped file matches; client restart may be required"
-			return client, true
-		}
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil {
 		client.Status = AgentUnverified
-		client.Detail = "user-scoped config does not match Atlas-managed argv"
+		client.Detail = readErr.Error()
 		return client, true
 	}
-	gotCmd, gotArgs, parsed, present, usable := inspectJSONNamed(path, GlobalMCPServerName)
+	inspect := host.InspectJSONServer
+	if toml {
+		inspect = host.InspectTOMLServer
+	}
+	entry, parsed, present, usable := inspect(raw, GlobalMCPServerName)
+	gotCmd, gotArgs := entry.Command, entry.Args
+	if toml || target == integrations.TargetCursor {
+		usable = usable && host.ManagedServerFields(entry, toml)
+	}
 	if !parsed {
 		client.Status = AgentUnverified
 		client.Detail = "user-scoped config is malformed"
@@ -604,6 +478,11 @@ func (a *App) inspectProjectGrok(root, workspaceID, executable string) *AgentCli
 		Provenance:    AgentProvenanceNative,
 		ServerName:    name,
 	}
+	if !host.ManagedServerFields(entry, true) {
+		client.Status = AgentUnverified
+		client.Detail = "project-scoped Grok entry has user customizations"
+		return &client
+	}
 	if commandMatchesAtlas(entry.Command, executable, a.lookPath()) && slicesEqual(entry.Args, expectedArgs) {
 		client.Status = AgentPendingClientRestart
 		client.Detail = "project-scoped Grok entry matches this workspace; client restart may be required"
@@ -650,35 +529,6 @@ func sameCommandPath(got, intended string) bool {
 		return true
 	}
 	return host.SameExecutable(got, intended)
-}
-
-func inspectJSONNamed(path, name string) (command string, args []string, parsed, present, usable bool) {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", nil, false, false, false
-	}
-	var doc map[string]any
-	if json.Unmarshal(raw, &doc) != nil {
-		return "", nil, false, false, false
-	}
-	servers, _ := doc["mcpServers"].(map[string]any)
-	if servers == nil {
-		return "", nil, true, false, false
-	}
-	value, exists := servers[name]
-	if !exists {
-		return "", nil, true, false, false
-	}
-	entry, _ := value.(map[string]any)
-	if entry == nil {
-		return "", nil, true, true, false
-	}
-	command, _ = entry["command"].(string)
-	args, ok := jsonStringSlice(entry["args"])
-	if strings.TrimSpace(command) == "" || !ok {
-		return command, args, true, true, false
-	}
-	return command, args, true, true, true
 }
 
 func readWorkspaceID(root string) string {

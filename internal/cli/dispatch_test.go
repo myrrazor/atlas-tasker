@@ -5,7 +5,50 @@ import (
 	"os"
 	"strings"
 	"testing"
+
+	"github.com/myrrazor/atlas-tasker/internal/apperr"
 )
+
+func TestDispatchNamedBulkPreviewAndApplyRespectBlockers(t *testing.T) {
+	withTempWorkspace(t)
+	mustCLI(t, "init", "--no-agents", "--no-backup")
+	mustCLI(t, "project", "create", "APP", "App")
+	for _, title := range []string{"Blocker", "Dependent"} {
+		mustCLI(t, "ticket", "create", "--project", "APP", "--title", title, "--type", "task", "--actor", "human:owner")
+	}
+	mustCLI(t, "agent", "create", "builder", "--name", "Builder", "--provider", "custom", "--enabled=false", "--actor", "human:owner")
+	if _, err := runCLI(t, "agent", "create", "builder", "--name", "Duplicate", "--provider", "custom", "--actor", "human:owner"); apperr.CodeOf(err) != apperr.CodeConflict {
+		t.Fatalf("expected duplicate agent conflict: %v", err)
+	}
+	bulk := func(flag string) bulkDispatchEntry {
+		t.Helper()
+		out, err := runCLI(t, "dispatch", "bulk", "--ticket", "APP-2", "--agent", "agent:builder", flag, "--actor", "human:owner", "--reason", "dispatch", "--json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var response struct {
+			Payload struct{ Items []bulkDispatchEntry }
+		}
+		if err := json.Unmarshal([]byte(out), &response); err != nil || len(response.Payload.Items) != 1 {
+			t.Fatalf("decode bulk: %v\n%s", err, out)
+		}
+		return response.Payload.Items[0]
+	}
+	if item := bulk("--dry-run"); item.OK || item.AgentID != "builder" || !containsString(item.ReasonCodes, "agent_disabled") {
+		t.Fatalf("duplicate should leave the profile disabled: %#v", item)
+	}
+	mustCLI(t, "agent", "enable", "builder", "--actor", "human:owner")
+	if item := bulk("--dry-run"); !item.OK || item.AgentID != "builder" {
+		t.Fatalf("expected qualified agent in preview: %#v", item)
+	}
+	mustCLI(t, "ticket", "link", "APP-2", "--blocked-by", "APP-1", "--actor", "human:owner", "--reason", "dependency")
+	if item := bulk("--dry-run"); item.OK || !containsString(item.ReasonCodes, "blocked_dependency") {
+		t.Fatalf("blocked ticket should be ineligible: %#v", item)
+	}
+	if item := bulk("--yes"); item.OK || item.RunID != "" || !strings.Contains(item.Error, "blocked_dependency") {
+		t.Fatalf("apply should reject blocked ticket: %#v", item)
+	}
+}
 
 func TestDispatchSuggestQueueAndBulkAutoRoute(t *testing.T) {
 	withTempWorkspace(t)

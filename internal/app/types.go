@@ -131,23 +131,21 @@ type RegisterOptions struct {
 }
 
 type InitOptions struct {
-	Root           string
-	GitMode        GitMode
-	Register       bool
-	Agents         bool
-	Backup         bool
-	DefaultProject bool
-	ProjectKey     string
-	ProjectName    string
-	OpenHome       bool
-	WriteClientCfg bool
-	Actor          contracts.Actor
+	Root                 string
+	GitMode              GitMode
+	Register             bool
+	ExplicitRegistration bool // The Home create form explicitly adds the new board.
+	Agents               bool
+	AgentTargets         []integrations.Target // Optional, explicitly selected instead of auto-detection.
+	Backup               bool
+	DefaultProject       bool
+	ProjectKey           string
+	ProjectName          string
+	OpenHome             bool
+	WriteClientCfg       bool
+	Actor                contracts.Actor
 	// SkipHomeService is for MCP stdio bootstrap, which must not spawn Home.
 	SkipHomeService bool
-}
-
-func (o *InitOptions) applyDefaults() {
-	o.GitMode = o.GitMode.Normalized()
 }
 
 type InitResult struct {
@@ -346,8 +344,10 @@ type DoctorReport struct {
 }
 
 type AttentionOptions struct {
-	Actor contracts.Actor
-	Limit int
+	WorkspaceID   string
+	IncludeHidden bool
+	Actor         contracts.Actor
+	Limit         int
 }
 
 type AttentionItem struct {
@@ -366,6 +366,9 @@ type AttentionReport struct {
 	Kind    string            `json:"kind"`
 	Items   []AttentionItem   `json:"items"`
 	Missing []WorkspaceRecord `json:"unavailable,omitempty"`
+	Counts  map[string]int    `json:"-"`
+	HasMore bool              `json:"has_more,omitempty"`
+	Failed  int               `json:"failed_workspaces,omitempty"`
 }
 
 type SearchOptions struct {
@@ -382,9 +385,12 @@ type SearchHit struct {
 }
 
 type SearchReport struct {
-	Kind  string      `json:"kind"`
-	Query string      `json:"query"`
-	Hits  []SearchHit `json:"hits"`
+	Kind        string      `json:"kind"`
+	Query       string      `json:"query"`
+	Hits        []SearchHit `json:"hits"`
+	HasMore     bool        `json:"has_more,omitempty"`
+	Unavailable int         `json:"unavailable_workspaces,omitempty"`
+	Failed      int         `json:"failed_workspaces,omitempty"`
 }
 
 type ServiceSettings struct {

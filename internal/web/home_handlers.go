@@ -33,6 +33,10 @@ type HomePage struct {
 	Workspaces      []app.WorkspaceRecord
 	Rows            []HomeWorkspaceRow
 	Attention       []app.AttentionItem
+	AttentionCounts map[string]int
+	HasMore         bool
+	Unavailable     int
+	Failed          int
 	Hits            []app.SearchHit
 	Query           string
 	Sort            string
@@ -64,15 +68,16 @@ type HomePage struct {
 }
 
 type HomeWorkspaceRow struct {
-	Record      app.WorkspaceRecord
-	Title       string
-	Location    string
-	HealthLabel string
-	Attention   int
-	Projects    int
-	Blocked     int
-	Available   bool
-	Hidden      bool
+	Record         app.WorkspaceRecord
+	Title          string
+	Location       string
+	HealthLabel    string
+	Attention      int
+	AttentionKnown bool
+	Projects       int
+	Blocked        int
+	Available      bool
+	Hidden         bool
 }
 
 type HomeGrantHit struct {
@@ -158,11 +163,8 @@ func (s *HomeServer) buildHomeListing(r *http.Request) HomePage {
 	} else {
 		page.Workspaces = listed
 	}
-	attention, err := s.application.Attention(r.Context(), app.AttentionOptions{Actor: s.cfg.Actor, Limit: 24})
-	if err == nil {
-		page.Attention = attention.Items
-	}
-	page.Rows = s.decorateWorkspaceRows(r, listed, page.Attention)
+	s.loadAttention(r, &page, 24)
+	page.Rows = s.decorateWorkspaceRows(r, listed, page.AttentionCounts)
 	sortHomeRows(page.Rows, page.Sort)
 	s.decorateHomeCreate(r, &page)
 	return page
@@ -189,15 +191,23 @@ func (s *HomeServer) decorateHomeCreate(r *http.Request, page *HomePage) {
 	page.FindHits = append(page.FindHits, pendingGrantHits(s.application.ListPendingGrants(), purpose)...)
 }
 
+func (s *HomeServer) loadAttention(r *http.Request, page *HomePage, limit int) {
+	report, err := s.application.Attention(r.Context(), app.AttentionOptions{Actor: s.cfg.Actor, Limit: limit, IncludeHidden: page.ShowHidden})
+	if err != nil {
+		page.Error = err.Error()
+		return
+	}
+	page.Attention = report.Items
+	page.AttentionCounts = report.Counts
+	page.HasMore = report.HasMore
+	page.Unavailable = len(report.Missing)
+	page.Failed = report.Failed
+}
+
 func (s *HomeServer) handleAttention(w http.ResponseWriter, r *http.Request) {
 	page := s.pageBase("attention")
 	page.Settings = s.application.Settings()
-	report, err := s.application.Attention(r.Context(), app.AttentionOptions{Actor: s.cfg.Actor, Limit: 80})
-	if err != nil {
-		page.Error = err.Error()
-	} else {
-		page.Attention = report.Items
-	}
+	s.loadAttention(r, &page, 80)
 	s.attachWorkspaceRail(r, &page)
 	s.renderHome(w, r, page, http.StatusOK)
 }
@@ -211,7 +221,7 @@ func (s *HomeServer) attachWorkspaceRail(r *http.Request, page *HomePage) {
 		return
 	}
 	page.Workspaces = listed
-	page.Rows = s.decorateWorkspaceRows(r, listed, page.Attention)
+	page.Rows = s.decorateWorkspaceRows(r, listed, page.AttentionCounts)
 }
 
 func (s *HomeServer) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -224,6 +234,9 @@ func (s *HomeServer) handleSearch(w http.ResponseWriter, r *http.Request) {
 			page.Error = err.Error()
 		} else {
 			page.Hits = report.Hits
+			page.HasMore = report.HasMore
+			page.Unavailable = report.Unavailable
+			page.Failed = report.Failed
 		}
 	}
 	s.attachWorkspaceRail(r, &page)
@@ -307,16 +320,17 @@ func (s *HomeServer) handleInitWorkspace(w http.ResponseWriter, r *http.Request)
 	}
 	settings := s.application.Settings()
 	result, err := s.application.Init(r.Context(), app.InitOptions{
-		Root:            grant.Path,
-		Register:        true,
-		Agents:          settings.Agents.AutoInstall,
-		Backup:          settings.LocalCheckpoints,
-		DefaultProject:  settings.DefaultProject,
-		ProjectKey:      projectKey,
-		ProjectName:     projectName,
-		WriteClientCfg:  false,
-		SkipHomeService: true,
-		Actor:           s.cfg.Actor,
+		Root:                 grant.Path,
+		Register:             true,
+		ExplicitRegistration: true,
+		Agents:               settings.Agents.AutoInstall,
+		Backup:               settings.LocalCheckpoints,
+		DefaultProject:       settings.DefaultProject,
+		ProjectKey:           projectKey,
+		ProjectName:          projectName,
+		WriteClientCfg:       false,
+		SkipHomeService:      true,
+		Actor:                s.cfg.Actor,
 	})
 	if err != nil {
 		s.renderWorkspaceFormError(w, r, err, "init")
@@ -796,15 +810,7 @@ func writeJSONHome(w http.ResponseWriter, kind string, payload any) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"kind": kind, "payload": payload})
 }
 
-func (s *HomeServer) decorateWorkspaceRows(r *http.Request, listed []app.WorkspaceRecord, attention []app.AttentionItem) []HomeWorkspaceRow {
-	counts := map[string]int{}
-	for _, item := range attention {
-		if item.TicketID != "" {
-			counts[item.WorkspaceID]++
-		} else if item.Health != "" && item.Health != app.HealthAvailable {
-			counts[item.WorkspaceID]++
-		}
-	}
+func (s *HomeServer) decorateWorkspaceRows(r *http.Request, listed []app.WorkspaceRecord, counts map[string]int) []HomeWorkspaceRow {
 	rows := make([]HomeWorkspaceRow, 0, len(listed))
 	for _, rec := range listed {
 		row := HomeWorkspaceRow{
@@ -812,10 +818,10 @@ func (s *HomeServer) decorateWorkspaceRows(r *http.Request, listed []app.Workspa
 			Title:       workspaceTitle(rec),
 			Location:    workspaceLocation(rec),
 			HealthLabel: healthLabel(rec.Health),
-			Attention:   counts[rec.WorkspaceID],
 			Available:   rec.Health == app.HealthAvailable,
 			Hidden:      rec.Visibility == app.VisibilityHidden,
 		}
+		row.Attention, row.AttentionKnown = counts[rec.WorkspaceID]
 		if row.Available {
 			if ws, err := s.bind(r, rec.WorkspaceID); err == nil {
 				if rollups, err := ws.Queries.ProjectRollups(r.Context()); err == nil {

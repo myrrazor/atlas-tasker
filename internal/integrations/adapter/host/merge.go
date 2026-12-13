@@ -36,7 +36,19 @@ func MergeJSONServer(existing []byte, name string, entry adapter.StandardServerE
 			}
 		}
 	}
+	if doc == nil || servers == nil {
+		return nil, fmt.Errorf("MCP configuration and mcpServers must be JSON objects")
+	}
 	owned := map[string]any{"type": entry.Type, "command": entry.Command, "args": entry.Args}
+	if raw, ok := servers[name]; ok {
+		var previous adapter.StandardServerEntry
+		if err := json.Unmarshal(raw, &previous); err != nil {
+			return nil, err
+		}
+		for key, value := range previous.Foreign {
+			owned[key] = value
+		}
+	}
 	body, err := json.Marshal(owned)
 	if err != nil {
 		return nil, err
@@ -47,21 +59,7 @@ func MergeJSONServer(existing []byte, name string, entry adapter.StandardServerE
 		return nil, err
 	}
 	doc["mcpServers"] = encodedServers
-	return json.MarshalIndent(json.RawMessage(mustObject(doc)), "", "  ")
-}
-
-func mustObject(doc map[string]json.RawMessage) []byte {
-	out := map[string]any{}
-	for key, raw := range doc {
-		var value any
-		if err := json.Unmarshal(raw, &value); err != nil {
-			out[key] = string(raw)
-			continue
-		}
-		out[key] = value
-	}
-	encoded, _ := json.Marshal(out)
-	return encoded
+	return json.MarshalIndent(doc, "", "  ")
 }
 
 // RemoveJSONServer deletes only the named Atlas-owned entry.
@@ -90,7 +88,56 @@ func RemoveJSONServer(existing []byte, name string) ([]byte, error) {
 		return nil, err
 	}
 	doc["mcpServers"] = encoded
-	return json.MarshalIndent(json.RawMessage(mustObject(doc)), "", "  ")
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+// ManagedServerFields rejects user customizations, even when the argv
+// matches. Two TOML defaults are still Atlas-owned: Codex writes
+// required = false, and the Grok CLI writes enabled = true. enabled = false
+// and every other foreign key (env, cwd, url, unknown keys) stay custom.
+func ManagedServerFields(entry adapter.StandardServerEntry, toml bool) bool {
+	if entry.Type != "" && entry.Type != adapter.RegistrationTransportStdio {
+		return false
+	}
+	for key, value := range entry.Foreign {
+		if !managedTOMLDefault(toml, key, value) {
+			return false
+		}
+	}
+	return true
+}
+
+func managedTOMLDefault(toml bool, key string, value json.RawMessage) bool {
+	if !toml {
+		return false
+	}
+	switch key {
+	case "required":
+		return string(value) == "false"
+	case "enabled":
+		return string(value) == "true"
+	default:
+		return false
+	}
+}
+
+// InspectJSONServer follows the same parsed, present, usable convention as InspectTOMLServer.
+func InspectJSONServer(raw []byte, name string) (entry adapter.StandardServerEntry, parsed, present, usable bool) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return entry, true, false, false
+	}
+	var doc struct {
+		Servers map[string]json.RawMessage `json:"mcpServers"`
+	}
+	if testhost.RejectDuplicateJSONKeys(raw) != nil || json.Unmarshal(raw, &doc) != nil {
+		return entry, false, false, false
+	}
+	server, found := doc.Servers[name]
+	if !found {
+		return entry, true, false, false
+	}
+	err := json.Unmarshal(server, &entry)
+	return entry, true, true, err == nil && entry.Command != ""
 }
 
 // DecodeAtlasEntry reads one mcpServers entry and reports Atlas ownership.
@@ -119,7 +166,12 @@ func MergeTOMLServer(existing []byte, name string, fields []TOMLField) ([]byte, 
 		}
 	}
 	table := renderTOMLTable(name, fields)
-	return replaceTOMLTable(existing, "mcp_servers."+name, table), nil
+	next := replaceTOMLTable(existing, "mcp_servers."+name, table)
+	var check map[string]any
+	if err := toml.Unmarshal(next, &check); err != nil {
+		return nil, fmt.Errorf("cannot safely merge TOML: %w", err)
+	}
+	return next, nil
 }
 
 // TOMLField is one key written into a managed [mcp_servers.<name>] table.
@@ -217,11 +269,14 @@ func replaceTOMLTable(existing []byte, header string, table string) []byte {
 
 func findTOMLTable(lines []string, header string) (int, int) {
 	want := "[" + header + "]"
-	alt := "[\"" + strings.TrimPrefix(header, "mcp_servers.") + "\"]"
+	name := strings.TrimPrefix(header, "mcp_servers.")
+	quoted := "[mcp_servers." + quoteTOMLString(name) + "]"
+	literal := "[mcp_servers.'" + name + "']"
 	start := -1
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == want || trimmed == "[mcp_servers."+quoteTOMLKey(strings.TrimPrefix(header, "mcp_servers."))+"]" || strings.HasPrefix(trimmed, "[mcp_servers.") && strings.Contains(trimmed, alt) {
+		heading, _, _ := strings.Cut(line, "#")
+		trimmed := strings.TrimSpace(heading)
+		if trimmed == want || trimmed == quoted || trimmed == literal {
 			start = i
 			break
 		}
@@ -260,6 +315,11 @@ func RemoveTOMLServer(existing []byte, name string) ([]byte, error) {
 	lines := splitKeep(string(existing))
 	start, end := findTOMLTable(lines, "mcp_servers."+name)
 	if start < 0 {
+		if servers, ok := check["mcp_servers"].(map[string]any); ok {
+			if _, present := servers[name]; present {
+				return nil, fmt.Errorf("cannot safely locate TOML table for %s", name)
+			}
+		}
 		return existing, nil
 	}
 	var out strings.Builder
@@ -269,7 +329,11 @@ func RemoveTOMLServer(existing []byte, name string) ([]byte, error) {
 		}
 		out.WriteString(line)
 	}
-	return []byte(out.String()), nil
+	next := []byte(out.String())
+	if _, parsed, present, _ := InspectTOMLServer(next, name); !parsed || present {
+		return nil, fmt.Errorf("cannot safely remove TOML table for %s", name)
+	}
+	return next, nil
 }
 
 // NativeFingerprint hashes the Atlas-owned native entry bytes.

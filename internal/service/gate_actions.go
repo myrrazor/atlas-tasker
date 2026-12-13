@@ -179,8 +179,21 @@ func (s *ActionService) ensureGatesForHandoff(ctx context.Context, run contracts
 	if nextGate != "" {
 		kinds = appendGateKind(kinds, nextGate)
 	}
+	next := contracts.RunStatusHandoffReady
+	for _, kind := range kinds {
+		if kind == contracts.GateKindOwner {
+			next = contracts.RunStatusAwaitingOwner
+			break
+		}
+		if kind == contracts.GateKindReview {
+			next = contracts.RunStatusAwaitingReview
+		}
+	}
+	if run.Status != next && !run.Status.Allows(next) {
+		return nil, ticket, run, apperr.New(apperr.CodeConflict, fmt.Sprintf("run %s cannot move from %s to %s", run.RunID, run.Status, next))
+	}
 	if len(kinds) == 0 {
-		run.Status = contracts.RunStatusHandoffReady
+		run.Status = next
 		return nil, ticket, run, nil
 	}
 	existing, err := s.Gates.ListGates(ctx, ticket.ID)
@@ -217,13 +230,7 @@ func (s *ActionService) ensureGatesForHandoff(ctx context.Context, run contracts
 		opened = append(opened, gate)
 		ticket.OpenGateIDs = appendStringUnique(ticket.OpenGateIDs, gate.GateID)
 	}
-	if hasGateKind(opened, contracts.GateKindOwner) {
-		run.Status = contracts.RunStatusAwaitingOwner
-	} else if hasGateKind(opened, contracts.GateKindReview) {
-		run.Status = contracts.RunStatusAwaitingReview
-	} else {
-		run.Status = contracts.RunStatusHandoffReady
-	}
+	run.Status = next
 	return opened, ticket, run, nil
 }
 
@@ -327,15 +334,6 @@ func appendGateKind(values []contracts.GateKind, kind contracts.GateKind) []cont
 		}
 	}
 	return append(values, kind)
-}
-
-func hasGateKind(gates []contracts.GateSnapshot, kind contracts.GateKind) bool {
-	for _, gate := range gates {
-		if gate.Kind == kind {
-			return true
-		}
-	}
-	return false
 }
 
 func appendStringUnique(values []string, value string) []string {

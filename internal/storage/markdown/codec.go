@@ -10,6 +10,7 @@ import (
 )
 
 type ticketFrontmatter struct {
+	EscapedBody          bool                       `yaml:"escaped_body,omitempty"`
 	ID                   string                     `yaml:"id"`
 	TicketUID            string                     `yaml:"ticket_uid,omitempty"`
 	Project              string                     `yaml:"project"`
@@ -94,20 +95,28 @@ func EncodeTicketMarkdown(ticket contracts.TicketSnapshot) (string, error) {
 		Sensitive:            ticket.Sensitive,
 		Schedule:             ticket.Schedule,
 	}
-	rawFM, err := yaml.Marshal(fm)
-	if err != nil {
-		return "", fmt.Errorf("marshal ticket frontmatter: %w", err)
-	}
-
-	acceptance := ""
-	for _, criterion := range ticket.AcceptanceCriteria {
-		trimmed := strings.TrimSpace(criterion)
-		if trimmed == "" {
-			continue
+	// Escape only structural lines. Mark escaped documents so old literal
+	// backslashes keep their original meaning. Continuations of a multiline
+	// criterion are indented to keep them in the same list item.
+	escape := func(text string) string {
+		lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(text, "\r\n", "\n")), "\n")
+		for i, line := range lines {
+			if ticketHeading(line) || strings.HasPrefix(line, "\\") {
+				lines[i] = "\\" + line
+				fm.EscapedBody = true
+			}
 		}
-		acceptance += "- " + trimmed + "\n"
+		return strings.Join(lines, "\n")
 	}
-	acceptance = strings.TrimSuffix(acceptance, "\n")
+	var criteria []string
+	for _, criterion := range ticket.AcceptanceCriteria {
+		if item := escape(criterion); item != "" {
+			if strings.Contains(item, "\n") {
+				fm.EscapedBody = true
+			}
+			criteria = append(criteria, "- "+strings.ReplaceAll(item, "\n", "\n  "))
+		}
+	}
 
 	body := strings.TrimSpace(fmt.Sprintf(`# Summary
 
@@ -125,11 +134,15 @@ func EncodeTicketMarkdown(ticket contracts.TicketSnapshot) (string, error) {
 
 %s
 `,
-		strings.TrimSpace(ticket.Summary),
-		strings.TrimSpace(ticket.Description),
-		acceptance,
-		strings.TrimSpace(ticket.Notes),
+		escape(ticket.Summary),
+		escape(ticket.Description),
+		strings.Join(criteria, "\n"),
+		escape(ticket.Notes),
 	))
+	rawFM, err := yaml.Marshal(fm)
+	if err != nil {
+		return "", fmt.Errorf("marshal ticket frontmatter: %w", err)
+	}
 
 	doc := fmt.Sprintf("---\n%s---\n\n%s\n", string(rawFM), body)
 	return doc, nil
@@ -146,7 +159,7 @@ func DecodeTicketMarkdown(doc string) (contracts.TicketSnapshot, error) {
 		return contracts.TicketSnapshot{}, fmt.Errorf("unmarshal ticket frontmatter: %w", err)
 	}
 
-	summary, description, acceptance, notes := parseTicketBody(body)
+	summary, description, acceptance, notes := parseTicketBody(body, fm.EscapedBody)
 
 	ticket := contracts.TicketSnapshot{
 		ID:                   fm.ID,
@@ -209,54 +222,63 @@ func splitFrontmatter(doc string) (string, string, error) {
 	return parts[0], parts[1], nil
 }
 
-func parseTicketBody(body string) (summary string, description string, acceptance []string, notes string) {
-	normalized := strings.ReplaceAll(strings.TrimSpace(body), "\r\n", "\n")
-	sections := map[string]string{}
-	current := ""
-	var buf strings.Builder
-	flush := func() {
-		if current != "" {
-			sections[current] = strings.TrimSpace(buf.String())
-			buf.Reset()
-		}
+func ticketHeading(line string) bool {
+	switch strings.TrimSpace(line) {
+	case "# Summary", "## Description", "## Acceptance Criteria", "## Notes":
+		return true
 	}
+	return false
+}
 
-	for _, line := range strings.Split(normalized, "\n") {
+func parseTicketBody(body string, escaped bool) (summary string, description string, acceptance []string, notes string) {
+	lines := strings.Split(strings.TrimSpace(body), "\n")
+	// Existing files may contain unescaped headings in the description.
+	// Match the first summary and description, then the last criteria and
+	// notes boundaries, preserving interior lines verbatim.
+	start, desc, criteria, end := -1, -1, -1, -1
+	for i, line := range lines {
 		switch strings.TrimSpace(line) {
 		case "# Summary":
-			flush()
-			current = "summary"
+			if start < 0 {
+				start = i
+			}
 		case "## Description":
-			flush()
-			current = "description"
+			if desc < 0 {
+				desc = i
+			}
 		case "## Acceptance Criteria":
-			flush()
-			current = "acceptance"
+			criteria = i
 		case "## Notes":
-			flush()
-			current = "notes"
+			end = i
+		}
+	}
+	unescape := func(line string) string {
+		if escaped {
+			return strings.TrimPrefix(line, "\\")
+		}
+		return line
+	}
+	sections := map[int][]string{}
+	current := -1
+	for i, line := range lines {
+		switch i {
+		case start, desc, criteria, end:
+			current = i
 		default:
-			if current != "" {
-				buf.WriteString(line)
-				buf.WriteString("\n")
+			if current == criteria && criteria >= 0 {
+				if escaped && strings.HasPrefix(line, "  ") && len(acceptance) > 0 {
+					acceptance[len(acceptance)-1] += "\n" + unescape(line[2:])
+					continue
+				}
+				item := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+				if item != "" {
+					acceptance = append(acceptance, unescape(item))
+				}
+			} else if current >= 0 {
+				sections[current] = append(sections[current], unescape(line))
 			}
 		}
 	}
-	flush()
-
-	summary = sections["summary"]
-	description = sections["description"]
-	notes = sections["notes"]
-	acceptance = make([]string, 0)
-	for _, line := range strings.Split(sections["acceptance"], "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "- ") {
-			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-		}
-		if trimmed != "" {
-			acceptance = append(acceptance, trimmed)
-		}
-	}
-
-	return summary, description, acceptance, notes
+	section := func(i int) string { return strings.TrimSpace(strings.Join(sections[i], "\n")) }
+	return section(start), section(desc), acceptance, section(end)
 }

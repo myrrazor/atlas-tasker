@@ -215,3 +215,56 @@ func TestHomeCrossOriginClaimRejected(t *testing.T) {
 		t.Fatalf("cross-origin claim status=%d", rec.Code)
 	}
 }
+
+func TestHomeCountsEveryWorkspaceAndReportsIncompleteSearch(t *testing.T) {
+	srv, application, root := newHomeHarness(t)
+	ctx := context.Background()
+	for _, name := range []string{"second", "unavailable"} {
+		dir := filepath.Join(filepath.Dir(root), name)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := application.Init(ctx, app.InitOptions{Root: dir, Register: true, DefaultProject: true}); err != nil && !app.IsPartial(err) {
+			t.Fatal(err)
+		}
+	}
+	listed, err := application.ListWorkspaces(ctx, app.ListOptions{})
+	if err != nil || len(listed) != 3 {
+		t.Fatalf("list: %+v %v", listed, err)
+	}
+	for index, count := range []int{25, 1} {
+		ws, err := application.Hub().Bind(ctx, listed[index].WorkspaceID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		projects, err := ws.Queries.Projects.ListProjects(ctx)
+		if err != nil || len(projects) != 1 {
+			t.Fatalf("projects: %+v %v", projects, err)
+		}
+		for range count {
+			homeSeedTicket(t, ws, projects[0].Key, "Matching task")
+		}
+	}
+	if err := os.Rename(listed[2].Path, listed[2].Path+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	page := srv.buildHomeListing(req)
+	if len(page.Attention) != 24 || !page.HasMore || page.Unavailable != 1 || page.AttentionCounts[listed[0].WorkspaceID] != 25 || page.AttentionCounts[listed[1].WorkspaceID] != 1 {
+		t.Fatalf("incomplete listing: items=%d more=%t unavailable=%d counts=%v error=%s", len(page.Attention), page.HasMore, page.Unavailable, page.AttentionCounts, page.Error)
+	}
+	report, err := application.Search(ctx, app.SearchOptions{Query: "Matching", Limit: 25})
+	if err != nil || len(report.Hits) != 25 || !report.HasMore || report.Unavailable != 1 {
+		t.Fatalf("search: hits=%d more=%t unavailable=%d err=%v", len(report.Hits), report.HasMore, report.Unavailable, err)
+	}
+	for _, path := range []string{"/", "/search?q=absent"} {
+		r := httptest.NewRequest(http.MethodGet, "http://127.0.0.1"+path, nil)
+		r.AddCookie(&http.Cookie{Name: srv.sessionCookieName(), Value: "home-token"})
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, r)
+		body := res.Body.String()
+		if res.Code != http.StatusOK || !strings.Contains(body, "Unavailable workspaces (1)") || strings.Contains(body, "No matches.") || (path == "/" && !strings.Contains(body, "Showing the first 24 items")) {
+			t.Fatalf("%s: %d %s", path, res.Code, excerpt(body, "Partial results"))
+		}
+	}
+}

@@ -786,6 +786,7 @@ func (s *Server) liveCard(ctx context.Context, r *http.Request, page BoardPage, 
 		AgentName:         agentName,
 		AgentColorClass:   colorClass,
 		BoardPath:         page.BoardPath,
+		FilterQuery:       page.FilterValues().Encode(),
 	}
 	html, err := s.renderFragment(r, "card", card)
 	if err != nil {
@@ -847,19 +848,9 @@ func (s *Server) liveActionsHTML(r *http.Request, id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	home, board, schedule, newTicket, prefix := s.navPaths()
-	page := BoardPage{
-		Page:          "board",
-		Actor:         s.cfg.Actor,
-		ReadOnly:      s.cfg.ReadOnly,
-		CSRFToken:     s.csrfToken(),
-		BoardPath:     board,
-		ActionPrefix:  prefix,
-		HomePath:      home,
-		SchedulePath:  schedule,
-		NewTicketPath: newTicket,
-		Detail:        &detail,
-	}
+	page := s.boardFilterPage(r)
+	page.Page, page.Actor, page.ReadOnly = "board", s.cfg.Actor, s.cfg.ReadOnly
+	page.CSRFToken, page.Detail = s.csrfToken(), &detail
 	return s.renderFragment(r, "drawerActions", page)
 }
 
@@ -876,24 +867,8 @@ func (s *Server) renderFragment(r *http.Request, name string, data any) (string,
 }
 
 func (s *Server) boardFilterPage(r *http.Request) BoardPage {
-	q := r.URL.Query()
-	home, board, schedule, newTicket, prefix := s.navPaths()
-	page := BoardPage{
-		Project:         firstNonEmpty(strings.TrimSpace(q.Get("project")), s.cfg.Project),
-		ProjectExplicit: strings.TrimSpace(q.Get("project")) != "",
-		View:            strings.TrimSpace(q.Get("view")),
-		Query:           strings.TrimSpace(q.Get("q")),
-		Assignee:        strings.TrimSpace(q.Get("assignee")),
-		Reviewer:        strings.TrimSpace(q.Get("reviewer")),
-		Label:           strings.TrimSpace(q.Get("label")),
-		Priority:        strings.TrimSpace(q.Get("priority")),
-		Type:            strings.TrimSpace(q.Get("type")),
-		BoardPath:       board,
-		ActionPrefix:    prefix,
-		HomePath:        home,
-		SchedulePath:    schedule,
-		NewTicketPath:   newTicket,
-	}
+	page := boardFilters(r.URL.Query(), s.cfg.Project)
+	page.HomePath, page.BoardPath, page.SchedulePath, page.NewTicketPath, page.ActionPrefix = s.navPaths()
 	if page.ProjectExplicit {
 		if canon, ok := s.canonicalProject(r.Context(), page.Project); ok {
 			page.Project = canon

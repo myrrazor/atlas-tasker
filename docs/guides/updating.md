@@ -25,7 +25,9 @@ tracker version --json
 
 Atlas requires `--yes` before it replaces the current executable. The install directory must be
 writable by the current user. Replacement is staged next to the existing binary, preserves its file
-mode, and rolls the old binary back into place if the final rename fails.
+mode, and uses a single atomic rename. If that fails, the old executable stays in place.
+For a script install with a matching receipt, the updater records the new version and hash
+so `tracker uninstall` can verify it. A receipt write failure produces a warning.
 
 Attestation verification uses `gh attestation verify`, so GitHub CLI **2.102.0 or newer** must be
 installed unless you explicitly skip attestations (`--skip-attestations` or `VERIFY_ATTESTATIONS=0`,
@@ -62,7 +64,7 @@ identifies the current stable version and records its hosted verification.
 
 ## What Update Does Not Change
 
-The command replaces only the running `tracker` binary. It does not edit workspaces, refresh
+The command updates the binary and any matching script receipt. It does not edit workspaces, refresh
 agent-integration files, register MCP clients, or change agent/provider configuration. Skills do
 not refresh automatically. After a binary replace, re-run `tracker init` **inside each
 workspace**, or the documented scoped setup / explicit install:

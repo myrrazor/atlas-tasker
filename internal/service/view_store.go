@@ -17,6 +17,20 @@ type ViewStore struct {
 	Root string
 }
 
+// Keep older views listable for correction, but never execute a view with
+// unsupported filters as a wider query.
+func validateViewScope(view contracts.SavedView) error {
+	if view.Kind != contracts.SavedViewKindBoard && len(view.Board.Columns) > 0 {
+		return fmt.Errorf("invalid saved view: columns require a board view")
+	}
+	if view.Kind != contracts.SavedViewKindQueue && view.Kind != contracts.SavedViewKindNext {
+		if len(view.Queue.Categories) > 0 || view.Actor != "" {
+			return fmt.Errorf("invalid saved view: categories and default actor require a queue or next view")
+		}
+	}
+	return nil
+}
+
 // ListViews returns all saved views sorted by name.
 func (s ViewStore) ListViews() ([]contracts.SavedView, error) {
 	entries, err := os.ReadDir(storage.ViewsDir(s.Root))
@@ -66,6 +80,9 @@ func (s ViewStore) LoadView(name string) (contracts.SavedView, error) {
 func (s ViewStore) SaveView(view contracts.SavedView) error {
 	view.Name = sanitizeViewName(view.Name)
 	if err := view.Validate(); err != nil {
+		return err
+	}
+	if err := validateViewScope(view); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(storage.ViewsDir(s.Root), 0o755); err != nil {

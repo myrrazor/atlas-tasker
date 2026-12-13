@@ -25,6 +25,7 @@
   - `.tracker/security/trust/`
   - `index.sqlite`
   - copied evidence artifacts that are not markdown
+- Atlas bundle import preserves the destination's `.tracker/config.toml`. Preview reports `atlas_bundle_destination_config_preserved` when the archive includes that file.
 - Atlas bundle import is snapshot-first. It restores canonical markdown snapshots into the target workspace, but it deliberately does not copy source `.tracker/events/` files or source `.tracker/imports/` job logs into the live target workspace. That avoids event-log collisions with the target workspace's own audit trail and keeps preview/apply deterministic.
 
 ## Structured source formats
@@ -37,7 +38,7 @@
   - `Status`
   - `Priority`
   - `Parent` / `Epic Link`
-  - `Blocks` / `Blocked By`
+  - `Blocks` and `Blocked By` as separate columns. If A blocks B and A is blocked by C, Atlas links C → A → B after creating all three tickets. It records each dependency on both tickets. Preview any pending CSV again after upgrading from a version that combined these columns.
 - GitHub JSON import currently expects an array of row objects with:
   - `project_key`
   - `project_name`
@@ -49,7 +50,7 @@
   - `url`
   - `number`
   - `kind`
-- structured imports are create-only in v1.5. Existing Atlas ticket ids are explicit conflicts, not merge targets.
+- Structured imports create tickets. Preview checks duplicate IDs, invalid rows and missing or cyclic relationships before creating any projects or tickets. Apply checks the current board again under the write lock. CSV row numbering includes the header, and JSON row numbering starts at one. GitHub issues require a positive number and a title. Existing Atlas ticket IDs are conflicts.
 
 ## ImportJob states
 - `previewed`

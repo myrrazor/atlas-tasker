@@ -432,7 +432,10 @@ func (s *Server) writeActionError(w http.ResponseWriter, r *http.Request, err er
 	if pathTicketID == "" {
 		pathTicketID = ticketID
 	}
-	q := url.Values{}
+	q, filtered := returnBoardFilters(r)
+	if !filtered {
+		q = url.Values{}
+	}
 	if pathTicketID != "" {
 		q.Set("ticket", pathTicketID)
 	}
@@ -440,7 +443,7 @@ func (s *Server) writeActionError(w http.ResponseWriter, r *http.Request, err er
 		q.Set("new", "1")
 	}
 	project := s.actionProject(r, pathTicketID)
-	if project != "" {
+	if !filtered && project != "" {
 		q.Set("project", project)
 	}
 	pageReq := r.Clone(r.Context())
@@ -452,7 +455,7 @@ func (s *Server) writeActionError(w http.ResponseWriter, r *http.Request, err er
 	}
 	page.Error = err.Error()
 	switch target {
-	case "create", "edit", "comment", "schedule", "link", "unlink", "archive", "claim", "assign":
+	case "create", "bulk", "edit", "comment", "schedule", "link", "unlink", "archive", "claim", "assign":
 		page.Form = r.Form
 		page.FormTarget = target
 	}
@@ -514,8 +517,8 @@ func actionTarget(path string) (string, string) {
 	if rest == "" {
 		return "", ""
 	}
-	if rest == "create" {
-		return "create", ""
+	if rest == "create" || rest == "bulk" {
+		return rest, ""
 	}
 	id, action, ok := strings.Cut(rest, "/")
 	if !ok {

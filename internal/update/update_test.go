@@ -15,6 +15,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/myrrazor/atlas-tasker/internal/uninstall"
 )
 
 func TestArchiveName(t *testing.T) {
@@ -80,9 +83,37 @@ func TestRunCheckAndApply(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
-	exePath := filepath.Join(t.TempDir(), "tracker")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "state"))
+	state := filepath.Join(home, "state", "atlas-tasker")
+	exePath := filepath.Join(home, "tracker")
 	if err := os.WriteFile(exePath, []byte("old-binary"), 0o755); err != nil {
 		t.Fatalf("seed executable: %v", err)
+	}
+	if err := os.WriteFile(exePath+".bak", []byte("my backup"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := uninstall.NewScriptReceipt(exePath, "v1.0.0", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := uninstall.WriteReceipt(state, receipt); err != nil {
+		t.Fatal(err)
+	}
+	aliasDir := filepath.Join(home, "bin-alias")
+	if err := os.Symlink(home, aliasDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, alias := matchingScriptReceipt(filepath.Join(aliasDir, "tracker")); alias.Digest != receipt.Digest {
+		t.Fatal("missed installation through symlinked bin directory")
+	}
+	hardLink := filepath.Join(home, "another-tracker")
+	if err := os.Link(exePath, hardLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, other := matchingScriptReceipt(hardLink); other.Digest != "" {
+		t.Fatal("claimed a separate executable")
 	}
 
 	attestCalls := 0
@@ -141,6 +172,15 @@ func TestRunCheckAndApply(t *testing.T) {
 
 	applyOpts := base
 	applyOpts.Yes = true
+	failed := applyOpts
+	failed.SkipAttestations = true
+	failed.Replace = func(src, dest string) error { return os.ErrPermission }
+	if _, err := Run(context.Background(), failed); err == nil {
+		t.Fatal("replacement failure was swallowed")
+	}
+	if _, unchanged := matchingScriptReceipt(exePath); unchanged.Digest != receipt.Digest {
+		t.Fatal("failed replacement changed the binary or receipt")
+	}
 	result, err = Run(context.Background(), applyOpts)
 	if err != nil {
 		t.Fatalf("apply: %v", err)
@@ -154,6 +194,25 @@ func TestRunCheckAndApply(t *testing.T) {
 	}
 	if string(got) != string(payload) {
 		t.Fatalf("updated binary = %q, want %q", got, payload)
+	}
+	if backup, err := os.ReadFile(exePath + ".bak"); err != nil || string(backup) != "my backup" {
+		t.Fatalf("unrelated backup changed: %q, %v", backup, err)
+	}
+	if _, updated := matchingScriptReceipt(exePath); updated.Version != tag || updated.BinarySHA256 == receipt.BinarySHA256 {
+		t.Fatalf("fresh script receipt missing: %+v", updated)
+	}
+	plan, err := uninstall.PlanUninstall(context.Background(), uninstall.Options{Home: home, StateDir: state})
+	if err != nil || !plan.CanApply {
+		t.Fatalf("uninstall preview refused after update: %+v, %v", plan, err)
+	}
+	if _, stale := matchingScriptReceipt(filepath.Join(home, "other")); stale.Digest != "" {
+		t.Fatal("claimed a different installation")
+	}
+	if err := uninstall.WriteReceipt(state, receipt); err != nil {
+		t.Fatal(err)
+	}
+	if _, stale := matchingScriptReceipt(exePath); stale.Digest != "" {
+		t.Fatal("claimed an executable with an unexpected hash")
 	}
 
 	upToDate := base
