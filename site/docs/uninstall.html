@@ -129,6 +129,7 @@ tracker uninstall --yes</pre>
           <li>Unrelated client config and other agents</li>
         </ul>
         <p>Removing the binary by hand still leaves repository data in place. Prefer <code>tracker uninstall</code> so managed Home units and Atlas-owned MCP blocks are in the plan.</p>
+        <p><code>tracker uninstall</code> removes a default Grok CLI Atlas entry in <code>~/.grok/config.toml</code> when the only extra field is <code>enabled = true</code>. An entry with <code>enabled = false</code>, <code>env</code>, <code>cwd</code>, <code>url</code>, or another custom field stays.</p>
 
       </article>
       <nav class="docs-pager" aria-label="Docs pages">

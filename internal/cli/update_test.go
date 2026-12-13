@@ -105,7 +105,7 @@ func TestUpdateUsesReportedVersion(t *testing.T) {
 	t.Setenv("VERIFY_ATTESTATIONS", "0")
 	old := buildinfo.Version
 	t.Cleanup(func() { buildinfo.Version = old })
-	for _, stamp := range []string{"dev", "v1.18.4"} {
+	for _, stamp := range []string{"dev", "v1.18.5"} {
 		buildinfo.Version = stamp
 		for _, mode := range []string{"--check", "--dry-run"} {
 			out, err := runCLI(t, "update", mode, "--version", "v99.0.0", "--json")

@@ -158,7 +158,7 @@ tracker views run sprint-42
 tracker views list
 tracker views delete sprint-42</pre>
         </div>
-        <p>Kinds: <code>board</code>, <code>search</code>, <code>queue</code>, <code>next</code>. Saved views also power other tools: <code>bulk --view</code> expands one into ticket IDs, and the web board can load one from its URL state.</p>
+        <p>Kinds: <code>board</code>, <code>search</code>, <code>queue</code>, <code>next</code>. <code>bulk --view</code>, the terminal, and the web board use the same filters and order as running the saved view. Queue and next views take an explicit <code>--actor</code>, then the actor saved on the view, then the usual actor resolution. The web board can also load a view from its URL state, lists failed IDs, and keeps those IDs in the retry form.</p>
 
         <h2>Watchers</h2>
         <div class="code-block">

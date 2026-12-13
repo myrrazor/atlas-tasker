@@ -85,7 +85,7 @@
         "name": "What platforms does Atlas Tasker support?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "The release installer supports macOS and Linux on arm64 and amd64. Building from source requires Go 1.26.11 or newer."
+          "text": "The release installer supports macOS and Linux on arm64 and amd64. Building from source requires Go 1.26.12 or newer."
         }
       },
       {
@@ -101,7 +101,7 @@
         "name": "Do I wire each coding agent by hand?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "No. The installer only places the binary; it does not initialize a repo or register agents. After install, tracker init detects Claude Code, Codex, Cursor (including cursor-agent), OpenClaw, and Grok and writes Atlas-managed MCP entries plus the worker skill unless you pass --no-agents. Restart the client. Grok needs its own project-trust prompt before local skills appear. Atlas does not start those agents. Open the repo and ask for the board. There is no second Atlas install inside the client."
+          "text": "No. The installer only places the binary; it does not initialize a repo or register agents. After install, tracker init detects Claude Code, Codex, Cursor (including cursor-agent), OpenClaw, and Grok and writes Atlas-managed MCP entries plus the worker skill unless you pass --no-agents. Restart the client. Grok needs its own project-trust prompt before local skills appear. Atlas does not start those agents. Open the repo and ask for the board. There is no second Atlas install inside the client. Run tracker init --integrations to choose clients before any files are written. A custom client entry is left in place and reported."
         }
       },
       {
@@ -190,7 +190,7 @@
           <code id="hero-install" tabindex="0">curl -fsSL https://raw.githubusercontent.com/myrrazor/atlas-tasker/main/scripts/install.sh | sh</code>
         </div>
         <button class="copy-button" type="button" data-copy="hero-install" aria-label="Copy curl install command">Copy command</button>
-        <p class="command-note">Needs <code>curl</code>, <code>tar</code>, and GitHub CLI (<code>gh</code>) 2.102.0+ · macOS or Linux · v1.18.4</p>
+        <p class="command-note">Needs <code>curl</code>, <code>tar</code>, and GitHub CLI (<code>gh</code>) 2.102.0+ · macOS or Linux · v1.18.5</p>
       </aside>
     </header>
 
@@ -225,7 +225,7 @@
                 <code id="gs-init-ask" tabindex="0">Initialize Atlas Tasker in this project.</code>
                 <button class="copy-button" type="button" data-copy="gs-init-ask" aria-label="Copy initialize prompt">Copy</button>
               </div>
-              <p>That is <code>tracker init</code>: board, local checkpoints, and integrations for agents already on this machine. No picker. Restart the agent. Grok also needs you to trust this project before local skills appear.</p>
+              <p>That is <code>tracker init</code>: board, local checkpoints, and integrations for agents already on this machine. No picker unless you pass <code>--integrations</code>, which asks before any writes and leaves a custom client entry in place. Restart the agent. Grok also needs you to trust this project before local skills appear.</p>
             </div>
           </li>
           <li>
@@ -463,14 +463,14 @@
           <div class="install-option">
             <div class="install-meta">
               <strong>Go install (pinned)</strong>
-              <span>No script · needs Go 1.26.11+</span>
+              <span>No script · needs Go 1.26.12+</span>
             </div>
             <div class="install-command">
               <span class="prompt" aria-hidden="true">$</span>
-              <code id="go-install" tabindex="0">go install github.com/myrrazor/atlas-tasker/cmd/tracker@v1.18.4</code>
+              <code id="go-install" tabindex="0">go install github.com/myrrazor/atlas-tasker/cmd/tracker@v1.18.5</code>
               <button class="copy-button" type="button" data-copy="go-install" aria-label="Copy Go install command">Copy</button>
             </div>
-            <p class="requirements">Building from source requires Go 1.26.11 or newer. With <code>GOTOOLCHAIN=auto</code>, Go downloads Go 1.26.11 only when your local toolchain is older. The install does not edit your <code>PATH</code>: add <code>$(go env GOPATH)/bin</code> to it in your shell profile if <code>command -v tracker</code> prints nothing. Go installs can report a published module tag without release-build provenance stamps.</p>
+            <p class="requirements">Building from source requires Go 1.26.12 or newer. With <code>GOTOOLCHAIN=auto</code>, Go downloads Go 1.26.12 only when your local toolchain is older. The install does not edit your <code>PATH</code>: add <code>$(go env GOPATH)/bin</code> to it in your shell profile if <code>command -v tracker</code> prints nothing. Go installs can report a published module tag without release-build provenance stamps.</p>
           </div>
 
           <div class="install-option">
@@ -483,7 +483,7 @@
               <code id="bin-option-a" class="install-block" tabindex="0">(
 set -e
 gh --version 2&gt;/dev/null | awk 'NR==1{f=$3; split(f,v,"."); ok=(f~/^[0-9]+\.[0-9]+/ &amp;&amp; (v[1]+0&gt;2 || (v[1]+0==2 &amp;&amp; v[2]+0&gt;=102)))} END{if(!ok){print "Atlas Tasker needs GitHub CLI (gh) 2.102.0 or newer. Upgrade it from https://cli.github.com/ (distro packages are often older) and re-run. " (f=="" ? "gh not found" : "Found gh " f "; minimum is 2.102.0") &gt; "/dev/stderr"; exit 1}}'
-VERSION=1.18.4
+VERSION=1.18.5
 PLATFORM=linux_amd64
 WORK=$(mktemp -d) &amp;&amp; cd "$WORK"
 trap 'cd / &amp;&amp; rm -rf "$WORK"' EXIT
@@ -561,7 +561,7 @@ cd / &amp;&amp; rm -rf "$WORK"
               <code id="first-board" tabindex="0">tracker board</code>
               <button class="copy-button" type="button" data-copy="first-board" aria-label="Copy board command">Copy</button>
             </div>
-            <p class="requirements"><code>tracker init</code> then <code>tracker</code> is the workspace path: default project, local checkpoints, Atlas-managed MCP named <code>atlas-tasker</code> for detected agents (no picker), and Home on <code>127.0.0.1:7432</code>. Restart the coding agent after init so it loads Atlas MCP. Mutation commands resolve identity from <code>--actor</code>, <code>TRACKER_ACTOR</code>, or <code>actor.default</code>; without one, they exit before writing. Include <code>--reason</code> to preserve why the change happened. The <a href="docs/getting-started.html">getting started guide</a> walks the whole path.</p>
+            <p class="requirements"><code>tracker init</code> then <code>tracker</code> is the workspace path: default project, local checkpoints, Atlas-managed MCP named <code>atlas-tasker</code> for detected agents (no picker), and Home on <code>127.0.0.1:7432</code>. <code>tracker init --integrations</code> asks before any writes; choosing none still creates the board, and a custom client entry is preserved. Restart the coding agent after init so it loads Atlas MCP. Mutation commands resolve identity from <code>--actor</code>, <code>TRACKER_ACTOR</code>, or <code>actor.default</code>; without one, they exit before writing. Include <code>--reason</code> to preserve why the change happened. The <a href="docs/getting-started.html">getting started guide</a> walks the whole path.</p>
           </div>
         </div>
       </div>
@@ -587,7 +587,7 @@ cd / &amp;&amp; rm -rf "$WORK"
         </details>
         <details>
           <summary>What platforms does Atlas Tasker support?</summary>
-          <p>The release installer supports macOS and Linux on arm64 and amd64. Building from source requires Go 1.26.11 or newer.</p>
+          <p>The release installer supports macOS and Linux on arm64 and amd64. Building from source requires Go 1.26.12 or newer.</p>
         </details>
         <details>
           <summary>How do coding agents use it?</summary>
@@ -595,7 +595,7 @@ cd / &amp;&amp; rm -rf "$WORK"
         </details>
         <details>
           <summary>Do I wire each coding agent by hand?</summary>
-          <p>No. The installer only places the binary; it does not initialize a repo or register agents. After install, tracker init detects Claude Code, Codex, Cursor (including cursor-agent), OpenClaw, and Grok and writes Atlas-managed MCP entries plus the worker skill unless you pass --no-agents. Restart the client. Grok needs its own project-trust prompt before local skills appear. Atlas does not start those agents. Open the repo and ask for the board. There is no second Atlas install inside the client.</p>
+          <p>No. The installer only places the binary; it does not initialize a repo or register agents. After install, tracker init detects Claude Code, Codex, Cursor (including cursor-agent), OpenClaw, and Grok and writes Atlas-managed MCP entries plus the worker skill unless you pass --no-agents. Restart the client. Grok needs its own project-trust prompt before local skills appear. Atlas does not start those agents. Open the repo and ask for the board. There is no second Atlas install inside the client. Run tracker init --integrations to choose clients before any files are written. A custom client entry is left in place and reported.</p>
         </details>
         <details>
           <summary>How do I get support?</summary>

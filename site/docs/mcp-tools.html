@@ -168,7 +168,7 @@
         <div class="tool-groups">
           <section class="tool-group">
             <h3>Create and organize</h3>
-            <p>Create project containers and tickets, edit ordinary ticket fields, set ownership and priority, manage labels, and build dependency or parent relationships without leaving MCP.</p>
+            <p>Create project containers and tickets, edit ordinary ticket fields, set ownership and priority, manage labels, and build dependency or parent relationships without leaving MCP. <code>atlas.ticket.create</code> applies the same workspace template as <code>tracker ticket create</code> to blank fields, including type, labels, reviewer, description, acceptance criteria, and policy. Supply <code>type</code> unless the template defines it. A missing template with an explicit type keeps the name and returns a <code>template_not_found</code> warning. A dependency cycle returns <code>conflict</code>.</p>
             <ul class="tool-list">
               <li><code>atlas.project.create</code></li><li><code>atlas.project.update</code></li><li><code>atlas.ticket.create</code></li><li><code>atlas.ticket.edit</code></li><li><code>atlas.ticket.assign</code></li><li><code>atlas.ticket.priority</code></li><li><code>atlas.ticket.label.add</code></li><li><code>atlas.ticket.label.remove</code></li><li><code>atlas.ticket.link</code></li><li><code>atlas.ticket.unlink</code></li><li><code>atlas.workspace.init</code></li><li><code>atlas.workspace.register</code></li><li><code>atlas.workspace.repair</code></li><li><code>atlas.workspace.hide</code></li><li><code>atlas.workspace.unhide</code></li><li><code>atlas.workspace.remove_pointer</code></li><li><code>atlas.views.save</code></li><li><code>atlas.views.delete</code></li><li><code>atlas.ticket.bulk</code></li><li><code>atlas.backup.run</code></li><li><code>atlas.restore.plan</code></li><li><code>atlas.settings.update</code></li>
             </ul>
@@ -182,7 +182,7 @@
           </section>
           <section class="tool-group">
             <h3>Review and complete</h3>
-            <p>Request review, approve or reject it, complete open-mode or separately gated work, and decide normal approval gates. Under <code>review_gate</code>, approval itself moves the ticket to Done.</p>
+            <p>Request review, approve or reject it, complete open-mode or separately gated work, and decide normal approval gates. Requesting review releases the worker lease. A named agent reviewer receives one local wakeup per gate. Under <code>review_gate</code>, approval itself moves the ticket to Done.</p>
             <ul class="tool-list">
               <li><code>atlas.ticket.request_review</code></li><li><code>atlas.ticket.approve</code></li><li><code>atlas.ticket.reject</code></li><li><code>atlas.ticket.complete</code></li><li><code>atlas.gate.approve</code></li><li><code>atlas.gate.reject</code></li>
             </ul>
