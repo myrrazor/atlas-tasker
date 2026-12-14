@@ -9,9 +9,10 @@ import (
 
 const procLocksChunk = 64 * 1024
 
-// readUntilEOF reads r until EOF. /proc/locks is a kernel seq_file: one
-// read can return a short chunk while later rows are still unread, so the
-// table is the concatenation of every chunk.
+// readUntilEOF reads r until EOF. /proc/locks is a seq_file: the kernel
+// resumes at a record index between read chunks, so rows can be skipped
+// while the lock table changes. os.ReadFile already read until EOF. The
+// bounded ~2-second retry in the probe is what fixes the flake.
 func readUntilEOF(r io.Reader) ([]byte, error) {
 	buf := make([]byte, 0, procLocksChunk)
 	tmp := make([]byte, procLocksChunk)
