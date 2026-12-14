@@ -15,8 +15,9 @@ const (
 )
 
 // PosixLocksOn reports how many /proc/locks rows list pid as holding a
-// lock on path. The table is read until EOF, then reread for up to two
-// seconds when the first snapshot shows no matching row.
+// lock on path. It retries for up to two seconds when a snapshot shows
+// no matching row. That bounded retry is what fixes the flake when a
+// seq_file read skips a row while the lock table changes.
 func PosixLocksOn(pid int, path string) int {
 	return waitForLockCount(func() int {
 		return posixLocksSnapshot(pid, path)
