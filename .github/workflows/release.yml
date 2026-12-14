@@ -117,10 +117,21 @@ jobs:
           fi
           cp "$bundle" dist/attestation-bundle.jsonl
           test -s dist/attestation-bundle.jsonl
+      - name: Require GitHub release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          notes="docs/release/${RELEASE_TAG}-github-release-notes.md"
+          if [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
+            echo "::error::missing or empty GitHub release notes: ${notes}"
+            exit 1
+          fi
       - name: Publish release assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           prerelease: ${{ contains(github.ref_name, '-rc') }}
+          body_path: docs/release/${{ github.ref_name }}-github-release-notes.md
           files: |
             dist/*.tar.gz
             dist/sbom-*.cdx.json

@@ -48,6 +48,8 @@ Hosted release sign-off requires:
 8. The installed binary completes the packaged smoke flow.
 9. The release evidence records archive name, checksum result, attestation result, install result, version metadata result, packaged smoke result, SBOM result, vulnerability result, and final ship/no-ship decision.
 
+Each tag needs `docs/release/<tag>-github-release-notes.md` on the tagged commit. The release job publishes that file as the GitHub release body and fails if the file is missing or empty.
+
 ## Stable Release Gate
 
 A stable public release requires:
