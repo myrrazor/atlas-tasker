@@ -60,7 +60,7 @@ Before public sign-off, a release actor must:
 8. run the packaged smoke flow from the installed binary
 9. record checksum, attestation, install, smoke, SBOM, vulnerability scan, and ship/no-ship evidence
 
-Each tag needs `docs/release/<tag>-github-release-notes.md` on the tagged commit. The release job publishes that file as the GitHub release body and fails if the file is missing or empty.
+Every tag, including release candidates such as `v1.19.0-rc1`, needs `docs/release/<tag>-github-release-notes.md` on the tagged commit. The release job publishes that file as the GitHub release body and fails if the file is missing, empty, or only whitespace.
 
 Read [public release gates](release/public-release-gates.md) for the source of truth.
 

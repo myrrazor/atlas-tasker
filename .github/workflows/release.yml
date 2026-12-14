@@ -13,6 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Require GitHub release notes
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          notes="docs/release/${RELEASE_TAG}-github-release-notes.md"
+          if [ ! -f "$notes" ] || ! grep -q '[^[:space:]]' "$notes"; then
+            echo "::error::missing or empty GitHub release notes: ${notes}"
+            exit 1
+          fi
       - name: Check workflow supply-chain policy
         run: sh scripts/check-workflow-security.sh
 
@@ -117,16 +127,6 @@ jobs:
           fi
           cp "$bundle" dist/attestation-bundle.jsonl
           test -s dist/attestation-bundle.jsonl
-      - name: Require GitHub release notes
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          set -eu
-          notes="docs/release/${RELEASE_TAG}-github-release-notes.md"
-          if [ ! -f "$notes" ] || [ ! -s "$notes" ]; then
-            echo "::error::missing or empty GitHub release notes: ${notes}"
-            exit 1
-          fi
       - name: Publish release assets
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
